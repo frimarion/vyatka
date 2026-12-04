@@ -353,7 +353,10 @@
       }
       if (this.op.kind === "update") {
         const touched = rows.filter(hit);
-        touched.forEach((r) => Object.assign(r, this.op.patch));
+        touched.forEach((r) => {
+          Object.assign(r, this.op.patch);
+          if (this.table === "rooms") r.updated_at = new Date(Math.max(Date.now(), (Date.parse(r.updated_at) || 0) + 1)).toISOString();
+        });
         this._save(db);
         touched.forEach((r) => bus?.postMessage({ kind: "pg", table: this.table, new: JSON.parse(JSON.stringify(r)) }));
         // update().select().maybeSingle() на бою отдаёт строку или null — по нему
@@ -512,12 +515,22 @@
         const h = heads[r.result_id] || {};
         // Как left join в migrations/018: оформление берём у турнира итога.
         const t = (db.tournaments || []).find((x) => h.tournament_id != null && String(x.id) === String(h.tournament_id));
-        return { name: h.name || "Турнир", played_at: h.played_at || null, place: r.place ?? null, ko: r.ko || 0, points: r.points || 0, entries: r.entries || 1,
-          tournament_id: h.tournament_id ?? null, card_art: t?.card_art ?? null };
+        return { name: h.name || "Турнир", played_at: h.played_at || null, place: r.place ?? null, ko: r.ko || 0, points: (r.points || 0) + (r.ko_pts || 0), entries: r.entries || 1,
+          tournament_id: h.tournament_id ?? null, card_art: t?.card_art ?? null, is_quarterly_final: !!t?.is_quarterly_final };
       })
       .sort((a, b) => String(b.played_at || "").localeCompare(String(a.played_at || "")));
     return {
       player: playerJson(me),
+      quarterly_champion: (db.tournaments || []).some((t) => {
+        if (!t.is_quarterly_final || t.status !== "past") return false;
+        const latest = (db.tournament_results || []).filter((r) => String(r.tournament_id) === String(t.id)
+          && new Date(r.played_at) <= new Date()).sort((a, b) => b.id - a.id)[0];
+        if (!latest) return false;
+        const players = (db.tournament_result_players || []).filter((r) => String(r.result_id) === String(latest.id));
+        const winners = players.filter((r) => Number(r.place) === 1);
+        return winners.length === 1 && players.every((r) => Number(r.place) >= 1)
+          && (String(winners[0].player_id) === String(pid) || (winners[0].player_id == null && nkey(winners[0].name) === key));
+      }),
       registrations: (db.registrations || [])
         .filter((r) => String(r.player_id) === String(pid) && r.status !== "cancelled")
         .map((r) => Number(r.tournament_id)),
@@ -618,7 +631,7 @@
         throw new Error('Данные турнира изменились. Проверь оплаты и места заново');
       }
       const snap = window.VPCrm.completionSnapshot(window.VP.normalizeState(structuredClone(room.state)),
-        { roomId: p_room_id, tournamentId: p_tournament_id });
+        { roomId: p_room_id, tournamentId: p_tournament_id, alreadyPast: t.status === 'past' });
       if (JSON.stringify(snap.players) !== JSON.stringify(p_snapshot.players)) throw new Error('Данные отчёта изменились');
       const existing = db.tournament_results.find((r) => r.report_key === snap.result.report_key);
       const id = existing?.id ?? Math.max(0, ...db.tournament_results.map((r) => r.id)) + 1;
@@ -629,6 +642,8 @@
       db.tournament_result_players.push(...snap.players.map((p) => ({ ...p, id: ++rowId, result_id: id, name_key: nkey(p.name) })));
       Object.assign(room.state.timer, { isRunning: false, isPaused: false, levelEndAt: null,
         pauseRemainingSec: null, breakUntil: null, savedRemainingSec: null, finalTableActive: false });
+      if (snap.result.rating_ko) room.state.tournament.ratingKo = true;
+      if (snap.rating) room.state.rating = snap.rating;
       room.state.tournament.finishedAt ||= new Date().toISOString();
       room.state._savedAt = Math.max(Date.now(), (room.state._savedAt || 0) + 1);
       t.status = 'past';
@@ -693,9 +708,10 @@
     vp_app_player_public(db, args) {
       const p = (db.players || []).find((x) => String(x.id) === String(args?.p_player_id));
       if (!p) return fail("player_not_found");
-      const history = appMe(db, p.id).history;
+      const { history, quarterly_champion } = appMe(db, p.id);
       return { data: {
         player: { id: p.id, name: p.name, photo_url: p.photo_url ?? null },
+        quarterly_champion,
         stats: {
           games: history.length,
           wins: history.filter((h) => h.place === 1).length,
@@ -756,6 +772,8 @@
       if (!pid) return fail("not_authorized");
       const t = (db.tournaments || []).find((x) => String(x.id) === String(args?.p_tournament_id));
       if (!t) return fail("tournament_not_found");
+      if (t.is_quarterly_final) return fail("quarterly_registration_closed");
+      if (t.is_monthly_final) return fail("final_invite_only");
       if (!["open", "running"].includes(t.status)) return fail("registration_closed");
       const mine = (db.registrations || []).find((r) => String(r.tournament_id) === String(t.id) && String(r.player_id) === String(pid));
       const taken = (db.registrations || []).filter((r) => String(r.tournament_id) === String(t.id) && r.status !== "cancelled").length;
@@ -876,7 +894,7 @@
       const ids = new Set((db.tournament_results || []).filter(h => {
         const rows = all.filter(r => String(r.result_id) === String(h.id));
         return new Date(h.played_at).getTime() >= start && new Date(h.played_at).getTime() < end && new Date(h.played_at) <= now
-          && (h.tournament_id == null || db.tournaments.some(t => String(t.id) === String(h.tournament_id) && t.status === "past" && !t.is_monthly_final))
+          && (h.tournament_id == null || db.tournaments.some(t => String(t.id) === String(h.tournament_id) && t.status === "past" && !t.is_monthly_final && !t.is_quarterly_final))
           && rows.length && rows.every(r => r.place != null && r.place >= 1);
       }).map(h => String(h.id)));
       const totals = new Map();
@@ -885,7 +903,7 @@
         const key = p ? `id:${p.id}` : `name:${nkey(r.name)}`;
         if (!totals.has(key)) totals.set(key, { player_id: p?.id ?? null, name: p?.name || r.name, points: 0, games: 0, wins: 0, ko: 0, results: new Set() });
         const item = totals.get(key);
-        item.points += Number(r.points) || 0;
+        item.points += (Number(r.points) || 0) + (Number(r.ko_pts) || 0);
         item.results.add(String(r.result_id)); item.games = item.results.size;
         item.wins += Number(r.place) === 1 ? 1 : 0;
         item.ko += Number(r.ko) || 0;
@@ -916,7 +934,7 @@
         .map((r) => {
           const p = (db.players || []).find((x) => String(x.id) === String(r.player_id))
             || (r.player_id == null ? (db.players || []).find((x) => nkey(x.name) === nkey(r.name)) : null);
-          return { place: r.place ?? null, name: r.name, ko: r.ko || 0, points: r.points || 0,
+          return { place: r.place ?? null, name: r.name, ko: r.ko || 0, points: (r.points || 0) + (r.ko_pts || 0),
             player_id: p?.id ?? null, photo_url: p?.photo_url ?? null };
         })
         .sort((a, b) => (a.place == null) - (b.place == null) || (a.place || 0) - (b.place || 0));

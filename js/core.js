@@ -239,6 +239,10 @@
     r.guarantee = clampInt(r.guarantee ?? 0, 0);
     if (!Array.isArray(r.payouts)) r.payouts = [];
     r.autoShown = !!r.autoShown;
+    if (r.isActive && r.KO_POOL === 0 && knockoutPointsPerKo(st)) {
+      r.entries = calcEntries(st) || 1;
+      Object.assign(r, calcPayouts(r.entries, r.r, r.guarantee, calcPresent(st)));
+    }
 
     if (st.info == null || typeof st.info !== "object") st.info = { bonusHand: DEFAULT_BONUS_HAND, comment: DEFAULT_BONUS_COMMENT };
     st.info.bonusHand = (st.info.bonusHand ?? "").toString().slice(0, 20);
@@ -260,6 +264,8 @@
         present: !!p?.present,
         reentries: clampInt(p?.reentries ?? 0, 0),
         status: p?.status || "registered",
+        ...(p?.present && p.status !== "busted" && TABLE_COUNTS.includes(p.seatTable)
+          ? { seatTable: p.seatTable } : {}),
         bustOrder: p?.bustOrder ?? null,
         place: p?.place ?? null,
         ko: clampInt(p?.ko ?? 0, 0),
@@ -325,6 +331,36 @@
 
   function nextBustOrder(st) {
     return st.players.reduce((m, p) => Math.max(m, clampInt(p.bustOrder ?? 0, 0)), 0) + 1;
+  }
+
+  const TABLE_COUNTS = [1, 2, 3, 4, 5];
+
+  function seatWaitingPlayers(st, tableCount = st.seating?.tableCount, redraw = false) {
+    if (!TABLE_COUNTS.includes(tableCount) || st.tournament?.finishedAt) return st;
+    const counts = Array(tableCount).fill(0);
+    const waiting = [];
+    for (const player of st.players) {
+      if (!player.present || player.status === "busted") {
+        delete player.seatTable;
+      } else if (!redraw && Number.isInteger(player.seatTable) && player.seatTable >= 1 && player.seatTable <= tableCount) {
+        counts[player.seatTable - 1]++;
+      } else {
+        waiting.push(player);
+      }
+    }
+    // Случайный порядок игроков и случайный выбор между одинаково свободными столами.
+    for (let i = waiting.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [waiting[i], waiting[j]] = [waiting[j], waiting[i]];
+    }
+    for (const player of waiting) {
+      const min = Math.min(...counts);
+      const tables = TABLE_COUNTS.slice(0, tableCount).filter((table) => counts[table - 1] === min);
+      player.seatTable = tables[Math.floor(Math.random() * tables.length)];
+      counts[player.seatTable - 1]++;
+    }
+    st.seating = { tableCount };
+    return st;
   }
 
   // ── Поиск по базе игроков ─────────────────────────────────────────────────
@@ -602,9 +638,7 @@
   }
 
   // ── Призовая зона (очки рейтинга) ────────────────────────────────────────
-  // Вятка: вход = 100 очков, гарантии по умолчанию нет — банк растёт только от
-  // входов. Ноки в рейтинге не участвуют: весь банк идёт в призовую зону, а
-  // головы остаются личным счётом игрока (ko) вне очков.
+  // Из 100 очков за вход 20 отводятся на нокауты, остаток идёт по местам.
   //
   // Мест в зоне — 15% входов, но не меньше десяти: на обычном вечере в 20–40
   // входов иначе очки забирали бы 3–6 человек и рейтинг месяца держался бы на
@@ -612,21 +646,26 @@
   // бы без владельца, и его очки пропали бы из банка. Реентри людей не
   // добавляют, поэтому потолок — пришедшие, а не входы.
   const PT_ENTRY = 100;
+  const PT_KO = 20;
   const DEFAULT_GUARANTEE = 0;
   const MIN_ITM_PLACES = 10;
+  function knockoutPointsPerKo(st, alreadyPast = false) {
+    const tour = st?.tournament;
+    return tour?.ratingKo || !(alreadyPast || tour?.finishedAt) ? PT_KO : 0;
+  }
   function calcItmPlaces(entries, players) {
     const E = clampInt(entries, 1);
     const cap = clampInt(players, 0) || E;
     return Math.max(1, Math.min(cap, Math.max(MIN_ITM_PLACES, Math.floor(0.15 * E))));
   }
-  function calcPayouts(entries, r = 0.8, guarantee = DEFAULT_GUARANTEE, players = 0) {
+  function calcPayouts(entries, r = 0.8, guarantee = DEFAULT_GUARANTEE, players = 0, koPoints = PT_KO) {
     const E = clampInt(entries, 1), rr = Number(r);
     if (!Number.isFinite(rr) || rr <= 0 || rr >= 1) throw new Error("r должен быть между 0 и 1");
     const guar = Math.max(0, Math.floor(Number(guarantee) || 0));
     const P = calcItmPlaces(E, players);
     const TOTAL = Math.max(guar, PT_ENTRY * E);
-    const KO_POOL = 0;
-    const ITM_POOL = TOTAL;
+    const KO_POOL = koPoints * E;
+    const ITM_POOL = TOTAL - KO_POOL;
     const weights = Array.from({ length: P }, (_, i) => Math.pow(rr, i));
     const wsum = weights.reduce((a, b) => a + b, 0);
     const base = weights.map((w) => Math.round(ITM_POOL * w / wsum));
@@ -644,7 +683,7 @@
     const ent = calcEntries(st) || 1;
     const rr = Number.isFinite(Number(st?.rating?.r)) ? Number(st.rating.r) : 0.8;
     const guar = clampInt(st?.rating?.guarantee ?? DEFAULT_GUARANTEE, 0);
-    const res = calcPayouts(ent, rr, guar, calcPresent(st));
+    const res = calcPayouts(ent, rr, guar, calcPresent(st), knockoutPointsPerKo(st));
     st.rating = { ...st.rating, entries: ent, r: rr, guarantee: guar, P: res.P,
       TOTAL: res.TOTAL, KO_POOL: res.KO_POOL, ITM_POOL: res.ITM_POOL,
       payouts: res.payouts, calculatedAt: new Date().toISOString() };
@@ -909,14 +948,14 @@
     plural, withPlural,
     RANKS, LEVEL_XP, XP_RULES, levelFromXp, levelProgress, levelLine,
     defaultLevels, normalizeLevels, initialState, normalizeState,
-    ensurePlayers, recomputePlaces, computeStatsFromPlayers, nextBustOrder, rollbackBustKo,
+    ensurePlayers, recomputePlaces, computeStatsFromPlayers, nextBustOrder, rollbackBustKo, TABLE_COUNTS, seatWaitingPlayers,
     buildTelegramPost, parseResultsPost, applyResults, mergePlayers,
     translitRuToEn, translitEnToRu, searchVariants,
     PAY_METHODS, DEFAULT_PAY_METHOD, isPayMethod, payMethodTitle, payMethodLabel,
     normalizePayments, getPayments, totalPaid, entriesOf, effectiveBuyIn, effectiveReentryCost, entryPrices, effectiveFreeEntries,
     addonStackFor, addonCostFor, calcExpected, remainingAmount, payStatus, tariffOf, buyInForTariff, calcPayTotals,
     calcEntries, calcAddonChips, calcTotalChips, calcAvg,
-    curLevel, playLevelNum, playLevelIdx, calcPayouts, calcItmPlaces, calcPresent, recalcRating,
+    curLevel, playLevelNum, playLevelIdx, calcPayouts, calcItmPlaces, calcPresent, recalcRating, PT_KO, knockoutPointsPerKo,
     PT_ENTRY, DEFAULT_GUARANTEE, MIN_ITM_PLACES,
     T, isOnBreak, breakRemainingSec, remainingSec, levelRemainingSec,
     lateRegRemainingSec, nextBreakInSec, advanceExpiredLevels, genRoomId,
@@ -925,7 +964,7 @@
   // Самопроверка призовой зоны: 100 входов без гарантии → 10 000 очков в ITM.
   try {
     const t = calcPayouts(100, 0.8);
-    console.assert(t.TOTAL === 10000 && t.KO_POOL === 0 && t.ITM_POOL === 10000 && t.P === 15
-      && t.payouts.reduce((a, b) => a + b, 0) === 10000, "[rating] self-test FAILED");
+    console.assert(t.TOTAL === 10000 && t.KO_POOL === 2000 && t.ITM_POOL === 8000 && t.P === 15
+      && t.payouts.reduce((a, b) => a + b, 0) === 8000, "[rating] self-test FAILED");
   } catch (e) { console.error("[rating] self-test FAILED", e); }
 })(window);

@@ -220,6 +220,7 @@ html{touch-action:manipulation;-webkit-text-size-adjust:100%}
 .art-freezeout{--art:url("assets/art/freezeout.webp");--art-shift:-40px}
 /* Финал месяца — не card_art, а флаг is_monthly_final: картинка идёт сама. */
 .art-final{--art:url("assets/art/final.webp");--art-shift:-40px}
+.art-quarter-final{--art:url("assets/art/quarter-final.webp");--art-shift:-32px}
 .tcard.art{
   color:var(--surface);border:none;min-height:176px;
   background:
@@ -1553,6 +1554,7 @@ document.addEventListener("touchmove", e => {
     tournament_not_found: "Турнир не найден.",
     registration_closed: "Запись на этот турнир закрыта.",
     final_invite_only: "В финал месяца проходит топ рейтинга — записываться не нужно.",
+    quarterly_registration_closed: "Запись на финал квартала в приложении закрыта.",
     confirmations_closed: "Подтверждение участия в финале ещё не открыли.",
     not_in_final: "Тебя нет в составе финала.",
     not_a_final: "Это не финал месяца.",
@@ -1638,7 +1640,7 @@ document.addEventListener("touchmove", e => {
   function regOpen(t) {
     if (t.status === "cancelled" || t.status === "past") return false;
     // Финал месяца: состав собирает админ, самому записаться нельзя.
-    if (t.is_monthly_final) return false;
+    if (t.is_monthly_final || t.is_quarterly_final) return false;
     if (isPast(t)) return false;
     const left = seatsLeft(t);
     if (left === 0 && !isReg(t.id)) return false;
@@ -2030,6 +2032,7 @@ document.addEventListener("touchmove", e => {
     const st = roomOf(t);
 
     out.push(`<span class="pill">${ICO.cal} ${escHtml(dateLabel(t.date))}</span>`);
+    if (t.is_quarterly_final) out.push('<span class="pill hot">Финал квартала</span>');
     // У сыгранного взнос и статус уже ни о чём: дата и сколько было игроков.
     if (past) {
       const cnt = t.registered_count || 0;
@@ -2042,9 +2045,9 @@ document.addEventListener("touchmove", e => {
       const lvl = st ? playLevelNum(st.structure.levels, st.timer.levelIndex) : 0;
       out.push(`<span class="pill live">Идёт${lvl ? ` · ур. ${lvl}` : ""}</span>`);
       if (st) out.push(`<span class="pill">${ICO.users} в игре ${fmtInt(st.stats.alive)}/${fmtInt(calcEntries(st))}</span>`);
-    } else if (t.is_monthly_final) {
+    } else if (t.is_monthly_final || t.is_quarterly_final) {
       // Места на финале не продаются — счётчик «осталось N» тут только путает.
-      out.push(`<span class="pill hot">Финал месяца</span>`);
+      if (t.is_monthly_final) out.push(`<span class="pill hot">Финал месяца</span>`);
       const cnt = t.registered_count || 0;
       if (cnt) out.push(`<span class="pill">${ICO.users} ${fmtInt(cnt)} ${plural(cnt, "финалист", "финалиста", "финалистов")}</span>`);
     } else {
@@ -2072,7 +2075,8 @@ document.addEventListener("touchmove", e => {
   // В строке истории флага нет, поэтому финал узнаём по турниру из расписания.
   const isFinal = (t) => !!(t?.is_monthly_final
     || (t?.tournament_id && tours.some((x) => x.id === Number(t.tournament_id) && x.is_monthly_final)));
-  const artOf = (t) => (isFinal(t) ? "final" : CARD_ART.includes(t?.card_art) ? t.card_art : "");
+  const artOf = (t) => t?.is_quarterly_final ? "quarter-final"
+    : isFinal(t) ? "final" : CARD_ART.includes(t?.card_art) ? t.card_art : "";
 
   function tcard(t, hero) {
     const cta = ctaFor(t);
@@ -2207,6 +2211,7 @@ document.addEventListener("touchmove", e => {
     renderAch("me", {
       games: hist.length,
       wins: hist.filter((h) => h.place === 1).length,
+      quarterlyChampion: me.quarterly_champion === true,
       ko: hist.reduce((a, h) => a + clampInt(h.ko, 0), 0),
       maxKo: hist.reduce((a, h) => Math.max(a, clampInt(h.ko, 0)), 0),
     }, p.id);
@@ -2367,6 +2372,7 @@ document.addEventListener("touchmove", e => {
     { id: "ko50", name: "50 нокаутов всего", icon: "💥", goal: 50, of: (s) => s.ko },
     { id: "games10", name: "10 сыгранных игр", icon: "🃏", goal: 10, of: (s) => s.games },
     { id: "win1", name: "Победа в турнире", icon: "🏆", goal: 1, of: (s) => s.wins },
+    { id: "quarter-champion", name: "Чемпион квартала", icon: "🏆", goal: 1, of: (s) => s.quarterlyChampion ? 1 : 0 },
     { id: "wins5", name: "5 побед в турнирах", icon: "👑", goal: 5, of: (s) => s.wins },
     { id: "leader", name: "Лидер рейтинга", icon: "⭐", goal: 1, of: (s) => s.leader ? 1 : 0 },
   ];
@@ -2459,6 +2465,7 @@ document.addEventListener("touchmove", e => {
       $("plKo").textContent = fmtInt(st.ko || 0);
       renderAch("pl", {
         games: Number(st.games) || 0, wins: Number(st.wins) || 0, ko: Number(st.ko) || 0,
+        quarterlyChampion: d?.quarterly_champion === true,
         maxKo: hist.reduce((a, h) => Math.max(a, clampInt(h.ko, 0)), 0),
       }, id);
       $("plHistInfo").textContent = hist.length ? String(st.games || hist.length) : "нет турниров";
@@ -2697,13 +2704,15 @@ document.addEventListener("touchmove", e => {
     // Помощник записи правит состав, пока турнир открыт или идёт. Состав
     // финала считается по рейтингу — его помощник не трогает.
     const helper = !!me?.player?.can_register_others && (t.status === "open" || t.status === "running")
-      && !t.is_monthly_final;
+      && !t.is_monthly_final && !t.is_quarterly_final;
     const fin = t.is_monthly_final && !isPast(t);
     const myFinal = fin && me?.player && Array.isArray(roster)
       ? roster.find((r) => !r.extra && Number(r.player_id) === Number(me.player.id)) : null;
 
     let cta;
-    if (fin && me?.player) {
+    if (t.is_quarterly_final) {
+      cta = isPast(t) ? "" : `<button class="ghost" type="button" disabled>${reg ? "Ты в составе финала ✓" : "Запись в приложении закрыта"}</button>`;
+    } else if (fin && me?.player) {
       // Финал месяца: «Записаться» нет. Игрок из топа подтверждает участие
       // или отказывается, когда админ откроет подтверждения.
       if (!myFinal) {
@@ -2766,7 +2775,7 @@ document.addEventListener("touchmove", e => {
                  ${Number(r.player_id) === Number(me?.player?.id) ? '<span class="tag hot">это ты</span>' : ""}
                  ${helper && r.player_id ? `<button class="ghost tiny" type="button" data-unreg="${Number(r.player_id)}" data-name="${escHtml(r.name)}">✕</button>` : ""}
                </div>`).join("")}</div>`
-            : '<div class="muted">Пока никто не записался — будь первым.</div>'}
+            : `<div class="muted">${t.is_quarterly_final ? "Состав пока не опубликован." : "Пока никто не записался — будь первым."}</div>`}
       </div>`}
 
       ${cta ? `<div class="stickyCta">${cta}</div>` : ""}

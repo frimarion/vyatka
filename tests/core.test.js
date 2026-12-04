@@ -48,13 +48,12 @@ A.equal(VP.calcEntries(st),5,'входы = пришедшие + реентри')
 const c=p('C'); c.ko=3; c.koDelta={ko:1};
 VP.rollbackBustKo(c); A.equal(c.ko,2);
 
-// призовая зона Вятки: вход = 100 очков, гарантии по умолчанию нет,
-// ноки в очках не участвуют — весь банк в призовой зоне
+// Из 100 очков за вход 80 идут на места и 20 на нокауты.
 const r=VP.calcPayouts(100,0.8);
-A.equal(r.TOTAL,10000); A.equal(r.KO_POOL,0); A.equal(r.ITM_POOL,10000); A.equal(r.P,15);
-A.equal(r.payouts.reduce((a,b)=>a+b,0),10000);
+A.equal(r.TOTAL,10000); A.equal(r.KO_POOL,2000); A.equal(r.ITM_POOL,8000); A.equal(r.P,15);
+A.equal(r.payouts.reduce((a,b)=>a+b,0),8000);
 // гарантия поднимает банк только если она выше входов
-A.equal(VP.calcPayouts(10,0.8,5000).TOTAL,5000);
+A.equal(VP.calcPayouts(10,0.8,5000).ITM_POOL,4800);
 A.equal(VP.calcPayouts(10,0.8,0).TOTAL,1000);
 
 // мест в зоне не меньше десяти, но не больше пришедших
@@ -63,7 +62,7 @@ A.equal(VP.calcPayouts(40,0.8,0,30).P,10);
 A.equal(VP.calcPayouts(100,0.8,0,80).P,15,'выше десяти — по-прежнему 15% входов');
 A.equal(VP.calcPayouts(9,0.8,0,6).P,6,'6 человек → очки всем шестерым');
 A.equal(VP.calcPayouts(14,0.8,0,8).P,8,'реентри людей не добавляют');
-{ const z=VP.calcPayouts(20,0.8,0,20); A.equal(z.payouts.reduce((a,b)=>a+b,0),2000);
+{ const z=VP.calcPayouts(20,0.8,0,20); A.equal(z.payouts.reduce((a,b)=>a+b,0),1600);
   A.ok(z.payouts.every((x,i)=>x>0&&(!i||x<=z.payouts[i-1])),'очки убывают и все больше нуля'); }
 
 // поздняя регистрация: остаток = текущий уровень + следующие до ПР
@@ -73,6 +72,30 @@ const lr=VP.lateRegRemainingSec(st);
 A.ok(lr>60 && lr<6*20*60, 'ПР считается по уровням: '+lr);
 
 console.log('все проверки прошли');
+
+// Рассадка сохраняет ручные назначения и заполняет самые свободные столы.
+{
+  const s = VP.normalizeState(VP.initialState());
+  s.players = Array.from({ length: 12 }, (_, i) => ({ name: 'Игрок ' + i, present: i < 10 }));
+  VP.seatWaitingPlayers(s);
+  A.ok(s.players.every(p => p.seatTable == null), 'до жеребьёвки мест нет');
+  VP.seatWaitingPlayers(s, 5, true);
+  A.deepEqual(VP.TABLE_COUNTS.map(table => s.players.filter(p => p.seatTable === table).length), [2, 2, 2, 2, 2]);
+  const moved = s.players[0];
+  const emptied = moved.seatTable;
+  moved.seatTable = emptied === 5 ? 1 : 5;
+  const originalTables = s.players.slice(0, 10).map(p => p.seatTable);
+  s.players[10].present = true;
+  VP.seatWaitingPlayers(s);
+  A.equal(s.players[10].seatTable, emptied);
+  A.deepEqual(s.players.slice(0, 10).map(p => p.seatTable), originalTables);
+  s.players[0].status = 'busted';
+  VP.seatWaitingPlayers(VP.normalizeState(s));
+  A.equal(s.players[0].seatTable, undefined, 'вылетевший освобождает стол');
+  A.equal(s.players[11].seatTable, undefined, 'непришедший остаётся вне рассадки');
+  VP.seatWaitingPlayers(s, 2, true);
+  A.deepEqual([1, 2].map(table => s.players.filter(p => p.seatTable === table).length), [5, 5]);
+}
 
 // ── Пост для Telegram ──────────────────────────────────────────────────────
 {

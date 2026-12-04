@@ -28,7 +28,7 @@ function tournamentState() {
 {
   const st = tournamentState();
   const p = (n) => st.players.find((x) => x.name === n);
-  p('Андрей').status = 'busted'; p('Андрей').bustOrder = VP.nextBustOrder(st);
+  p('Андрей').status = 'busted'; p('Андрей').bustOrder = VP.nextBustOrder(st); p('Андрей').ko = 2;
   p('Ваня').status = 'busted'; p('Ваня').bustOrder = VP.nextBustOrder(st);
   VP.computeStatsFromPlayers(st);
 
@@ -39,6 +39,12 @@ function tournamentState() {
   A.equal(snap.result.players_count, 3);
   A.equal(snap.result.entries, 4, 'входы = пришедшие + реентри');
   A.equal(snap.result.reentries, 1);
+  A.equal(snap.players[0].ko_pts, 40, 'нокауты дают очки и без показанной призовой зоны');
+  A.equal(snap.players[0].points, 0, 'очки за нокауты хранятся отдельно от очков за место');
+  st.tournament.finishedAt = '2026-03-10T21:00:00.000Z';
+  A.equal(CRM.snapshotFromState(st).players[0].ko_pts, 0, 'у старых завершённых турниров действует прежняя схема');
+  st.tournament.ratingKo = true;
+  A.equal(CRM.snapshotFromState(st).players[0].ko_pts, 40, 'пересохранение нового турнира сохраняет начисление');
 
   // Деньги совпадают с вкладкой оплаты
   const totals = VP.calcPayTotals(st);

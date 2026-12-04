@@ -11,9 +11,10 @@
   const opts = list => '<option value="">Выбери игрока</option>' + list.map(p => `<option value="${esc(p.player_id == null ? 'name:' + p.name : p.player_id)}">${esc(p.name)} — ${p.place || 'в игре'}</option>`).join('');
   function snapshot(st) {
     const normalized = structuredClone(st); VP.computeStatsFromPlayers(normalized);
-    return st.tournament?.finishedAt || tournament.status === 'past'
-      ? VPCrm.completionSnapshot(normalized, { roomId: tournament.room_id, tournamentId: tournament.id })
-      : VPCrm.snapshotFromState(normalized, { roomId: tournament.room_id, tournamentId: tournament.id });
+    const opts = { roomId: tournament.room_id, tournamentId: tournament.id, alreadyPast: tournament.status === 'past' };
+    return st.tournament?.finishedAt || opts.alreadyPast
+      ? VPCrm.completionSnapshot(normalized, opts)
+      : VPCrm.snapshotFromState(normalized, opts);
   }
   async function load() {
     if (busy) return;
@@ -35,7 +36,8 @@
     }
     const rows = normalized.players.filter(p => p.present).sort((a,b) => (a.place || 0) - (b.place || 0));
     $('player').innerHTML = $('other').innerHTML = opts(rows);
-    $('roster').innerHTML = '<table><thead><tr><th>Место</th><th>Игрок</th><th>Очки</th></tr></thead><tbody>' + rows.map(p => `<tr><td>${p.place || 'В игре'}</td><td>${esc(p.name)}</td><td>${VPCrm.pointsForPlace(normalized,p.place)}</td></tr>`).join('') + '</tbody></table>';
+    const pointsPerKo = VP.knockoutPointsPerKo(normalized, t.status === 'past');
+    $('roster').innerHTML = '<table><thead><tr><th>Место</th><th>Игрок</th><th>Очки</th></tr></thead><tbody>' + rows.map(p => `<tr><td>${p.place || 'В игре'}</td><td>${esc(p.name)}</td><td>${VPCrm.pointsForPlace(normalized,p.place) + VP.clampInt(p.ko, 0) * pointsPerKo}</td></tr>`).join('') + '</tbody></table>';
     $('roomLink').href = 'admin.html?room=' + encodeURIComponent(t.room_id);
     $('tournamentInfo').textContent = `${t.name} · ${rows.length} участников · ${t.status === 'past' || original.tournament?.finishedAt ? 'завершён' : 'текущий турнир'}`;
     const { data: logs, error: he } = await sb.from('tournament_corrections').select('id,reason,created_at,undo_of,before_state,after_state').eq('tournament_id', t.id).order('id', { ascending: false }).limit(20);
@@ -59,10 +61,11 @@
     const diffs = [];
     for (const p of after.players) {
       const old = before.players.find(x => x.player_id === p.player_id && x.name === p.name);
-      if (!old) diffs.push(`${p.name}: восстановлен, ${p.place ? 'место ' + p.place : 'в игре'}, ${p.points} очков`);
-      else if (old.place !== p.place || old.points !== p.points || old.ko !== p.ko) diffs.push(`${p.name}: место ${old.place || 'в игре'} → ${p.place || 'в игре'}, очки ${old.points} → ${p.points}, нокауты ${old.ko} → ${p.ko}`);
+      const points = p.points + p.ko_pts;
+      if (!old) diffs.push(`${p.name}: восстановлен, ${p.place ? 'место ' + p.place : 'в игре'}, ${points} очков`);
+      else if (old.place !== p.place || old.points !== p.points || old.ko !== p.ko) diffs.push(`${p.name}: место ${old.place || 'в игре'} → ${p.place || 'в игре'}, очки ${old.points + old.ko_pts} → ${points}, нокауты ${old.ko} → ${p.ko}`);
     }
-    for (const p of before.players) if (!after.players.some(x => x.player_id === p.player_id && x.name === p.name)) diffs.push(`${p.name}: будет удалён из участников и результатов турнира (${p.points} очков). Его входы и оплаты будут исключены из отчёта; профиль в клубе сохранится.`);
+    for (const p of before.players) if (!after.players.some(x => x.player_id === p.player_id && x.name === p.name)) diffs.push(`${p.name}: будет удалён из участников и результатов турнира (${p.points + p.ko_pts} очков). Его входы и оплаты будут исключены из отчёта; профиль в клубе сохранится.`);
     $('changes').innerHTML = '<ul>' + diffs.map(s => `<li>${esc(s)}</li>`).join('') + '</ul>';
     $('moneyChanges').textContent = `К оплате: ${money(before.result.expected)} → ${money(after.result.expected)}. Оплачено: ${money(before.result.paid)} → ${money(after.result.paid)}. Долг: ${money(before.result.debt)} → ${money(after.result.debt)}.`;
     $('preview').hidden = false; $('preview').scrollIntoView({ behavior: 'smooth', block: 'start' }); $('save').focus();

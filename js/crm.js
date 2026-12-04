@@ -47,7 +47,7 @@
     return (alive.length === 1 && busted > 0) ? alive[0] : null;
   }
 
-  function playerSnapshot(p, state, winner) {
+  function playerSnapshot(p, state, winner, pointsPerKo = VP.knockoutPointsPerKo(state)) {
     const tour = state?.tournament;
     const byMethod = { transfer: 0, cash: 0, card: 0 };
     (VP.getPayments ? VP.getPayments(p) : (p.payments || [])).forEach((x) => {
@@ -57,13 +57,15 @@
     const paid = VP.totalPaid ? VP.totalPaid(p) : 0;
     const own = Number.isFinite(Number(p.place)) && Number(p.place) > 0 ? Number(p.place) : null;
     const place = own ?? (winner && winner === p ? 1 : null);
+    const ko = clampInt(p.ko, 0);
     return {
       player_id: p.player_id ?? null,
       name: normName(p.name),
       place,
       entries: VP.entriesOf ? VP.entriesOf(p) : 1 + clampInt(p.reentries, 0),
       reentries: clampInt(p.reentries, 0),
-      ko: clampInt(p.ko, 0),
+      ko,
+      ko_pts: ko * pointsPerKo,
       points: pointsForPlace(state, place),
       buy_in: VP.effectiveBuyIn ? VP.effectiveBuyIn(p, tour) : clampInt(tour?.defaultBuyIn, 0),
       expected,
@@ -83,7 +85,8 @@
     const tour = st.tournament || {};
     const present = (Array.isArray(st.players) ? st.players : []).filter((p) => p && p.present && normName(p.name));
     const winner = finishedWinner(st);
-    const players = present.map((p) => playerSnapshot(p, st, winner));
+    const pointsPerKo = VP.knockoutPointsPerKo(st, opts.alreadyPast);
+    const players = present.map((p) => playerSnapshot(p, st, winner, pointsPerKo));
 
     const sum = (f) => players.reduce((a, p) => a + clampInt(p[f], 0), 0);
     const playedAt = opts.playedAt || tour.createdAt || new Date().toISOString();
@@ -92,6 +95,7 @@
         report_key: reportKey(st, opts.roomId),
         room_id: opts.roomId || null,
         tournament_id: opts.tournamentId ?? null,
+        rating_ko: pointsPerKo > 0,
         name: normName(tour.name) || "Без названия",
         played_at: new Date(playedAt).toISOString(),
         buy_in: clampInt(tour.defaultBuyIn, 0),
@@ -143,7 +147,7 @@
       a.entries += clampInt(r.entries, 0);
       a.reentries += clampInt(r.reentries, 0);
       a.ko += clampInt(r.ko, 0);
-      a.points += clampInt(r.points, 0);
+      a.points += clampInt(r.points, 0) + clampInt(r.ko_pts, 0);
       a.expected += clampInt(r.expected, 0);
       a.paid += clampInt(r.paid, 0);
       a.debt += clampInt(r.debt, 0);
@@ -334,6 +338,7 @@
     if (rows.length < 2 || rows.some((p, i) => p.place !== i + 1)) {
       throw new Error("Сначала укажи итоговые места всех пришедших игроков. Последнему оставшемуся игроку первое место назначится автоматически.");
     }
+    if (snap.result.rating_ko && state.rating?.KO_POOL > 0) snap.rating = state.rating;
     return snap;
   }
 

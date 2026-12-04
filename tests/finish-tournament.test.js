@@ -25,24 +25,29 @@ const sql = (name) => fs.readFileSync(path.join(__dirname, '../migrations', name
       create function public.is_admin() returns boolean language sql as $$ select auth.uid() = '${owner}'::uuid $$;
       create function public.can_access_room(text) returns boolean language sql as $$ select coalesce(public.is_admin(), false) $$;
       create function public.touch_updated_at() returns trigger language plpgsql as $$ begin new.updated_at := now(); return new; end $$;
-      create table public.tournaments(id bigint primary key, room_id text, name text, status text);
+      create table public.tournaments(id bigint primary key, room_id text, name text, status text,
+        is_monthly_final boolean not null default false);
       create table public.rooms(room_id text primary key, state jsonb);
-      create table public.players(id bigint primary key);
+      create table public.players(id bigint primary key, name text, name_key text, photo_url text);
+      create table public.rating_adjustments(player_id bigint, points integer, awarded_at timestamptz);
+      create table public.vp_xp_totals(player_id bigint, xp integer);
+      create table public.vp_levels(level integer, xp_from integer, rank_key text);
       insert into public.players values (1), (2);
       insert into public.tournaments values (7, 'ROOM', 'Final', 'running');
       set test.uid = '${owner}';
     `);
     await db.exec(sql('004_results.sql'));
     await db.exec(sql('020_finish_tournament.sql'));
+    await db.exec(sql('040_knockout_rating.sql'));
     // Reapplying a migration must be safe.
-    await db.exec(sql('020_finish_tournament.sql'));
+    await db.exec(sql('040_knockout_rating.sql'));
     const state = {
       // Clock synchronization can produce fractional milliseconds (production regression).
       _savedAt: 1790379576169.5,
       tournament: { name: 'Final', createdAt: '2026-09-25T11:00:00Z', defaultBuyIn: 700 },
       players: [
         { player_id: 1, name: 'Winner', present: true, status: 'active', payments: [{ method: 'cash', amount: 700 }] },
-        { player_id: 2, name: 'Second', present: true, status: 'busted', place: 2, payments: [] },
+        { player_id: 2, name: 'Second', present: true, status: 'busted', place: 2, ko: 3, payments: [] },
         { name: 'Absent', present: false },
       ],
       rating: { isActive: true, payouts: [100, 50] },
@@ -87,6 +92,10 @@ const sql = (name) => fs.readFileSync(path.join(__dirname, '../migrations', name
     A.equal(saved.players.length, 2);
     A.equal(saved.players[0].points, 100);
     A.equal(saved.players[0].place, 1);
+    A.equal(saved.players[1].ko_pts, 60);
+    A.equal(saved.players[1].points, 50, 'place points stay separate');
+    const standings = (await db.query("select player_id::int, points::int from vp_app_rating('all')")).rows;
+    A.deepEqual(standings, [{player_id: 2, points: 110}, {player_id: 1, points: 100}]);
     A.equal(result.state.timer.levelIndex, 5, 'finishing does not reset the level');
     for (const key of ['isRunning', 'isPaused', 'finalTableActive']) A.equal(result.state.timer[key], false);
     for (const key of ['levelEndAt', 'breakUntil', 'savedRemainingSec', 'pauseRemainingSec']) A.equal(result.state.timer[key], null);
@@ -98,6 +107,9 @@ const sql = (name) => fs.readFileSync(path.join(__dirname, '../migrations', name
     saved = await all();
     A.equal(saved.results.length, 1, 'retry upserts the same report');
     A.equal(saved.players.length, 2, 'retry replaces the same player rows');
+    A.equal(saved.players[1].ko_pts, 60, 'retry does not add the knockout points twice');
+    await db.exec(sql('021_rating_min_10_places.sql'));
+    A.deepEqual(await all(), saved, 'the old migration leaves the new prize fund alone');
     const invalidPlayer = structuredClone(snap); invalidPlayer.players[1].player_id = 999;
     await A.rejects(call(again.state, invalidPlayer), /foreign key/);
     A.deepEqual(await all(), saved, 'failure after deleting player rows rolls back the whole transaction');
@@ -106,6 +118,7 @@ const sql = (name) => fs.readFileSync(path.join(__dirname, '../migrations', name
     A.equal(staleWrite.timer.isRunning, false, 'an old tab cannot restart the completed timer');
     A.equal(staleWrite.timer.breakUntil, null);
     A.equal(staleWrite.tournament.finishedAt, again.state.tournament.finishedAt);
+    A.equal(staleWrite.tournament.ratingKo, true);
     await db.exec("update tournaments set room_id = 'OTHER'");
     await A.rejects(call(again.state), /Привязка/);
     await db.exec("update tournaments set room_id = 'ROOM', status = 'cancelled'");

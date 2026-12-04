@@ -114,9 +114,16 @@ body.tournamentsPage #screenForm{margin-top:16px}
       <textarea id="fDesc" rows="2" maxlength="400" placeholder="Фриз-аут с одним реентри, бонус за руку дня."></textarea></div>
     <div class="field"><label>Особенности — по одной в строке</label>
       <textarea id="fFeatures" rows="3" placeholder="BB ante&#10;Один реентри&#10;Аддон 2000 фишек"></textarea></div>
+    <div class="field"><label for="fFinalKind">Тип турнира</label>
+      <select id="fFinalKind">
+        <option value="">Обычный турнир</option>
+        <option value="monthly">Финал месяца</option>
+        <option value="quarterly">Финал квартала</option>
+      </select></div>
+    <p class="muted" id="fQuarterHint" hidden>Список участников можно собрать вручную через «Записались».</p>
     <!-- Оформление карточки в приложении: картинка справа, текст слева.
          Значения — те же, что в tournaments_card_art_check и CARD_ART в index.html. -->
-    <div class="field"><label>Карточка в приложении</label>
+    <div class="field" id="fCardArtWrap"><label for="fCardArt">Карточка в приложении</label>
       <select id="fCardArt">
         <option value="">Обычная</option>
         <option value="joker">Joker — с джокером</option>
@@ -127,13 +134,6 @@ body.tournamentsPage #screenForm{margin-top:16px}
         <option value="mafia">Мафия — человек в маске</option>
         <option value="freezeout">Фризаут</option>
       </select></div>
-    <!-- Финал месяца: «Записаться» в приложении нет. Состав — топ по рейтингу
-         месяца (столько, сколько мест), игроки подтверждают участие сами,
-         когда админ откроет подтверждения (миграция 033). -->
-    <label class="checkRow" style="margin-top:4px;font-size:14px">
-      <input id="fMonthlyFinal" type="checkbox"/>
-      <span><b>🏆 Финал месяца</b> — состав: топ рейтинга месяца по числу мест. Игроки подтверждают участие в приложении. Карточка — с кубком, вместо выбранной выше.</span>
-    </label>
     <div class="field" id="fFinalMonthWrap" style="display:none"><label>Рейтинг за месяц</label>
       <input id="fFinalMonth" type="month"/>
       <div class="muted" style="font-size:12px;margin-top:4px">Пусто — месяц перед датой финала.</div></div>
@@ -332,7 +332,7 @@ body.tournamentsPage #screenForm{margin-top:16px}
     return `<div class="tRow${past ? " isPast" : ""}" id="row-${t.id}">
       <div class="tTop">
         <span class="tName">${escHtml(t.name || "Без названия")}</span>
-        <span class="sPill s-${t.status}">${escHtml(STATUS[t.status] || t.status)}</span>
+        <span class="sPill s-${t.status}">${escHtml(t.is_quarterly_final && t.status === "open" ? "В расписании" : STATUS[t.status] || t.status)}</span>
         ${stale ? '<span class="tag hot">дата прошла — заверши</span>' : ""}
       </div>
       <div class="tPills">
@@ -342,6 +342,7 @@ body.tournamentsPage #screenForm{margin-top:16px}
         ${t.room_id ? `<span class="tag gold mono">🎮 ${escHtml(t.room_id)}</span>` : '<span class="tag">без комнаты</span>'}
         ${t.start_stack ? `<span class="tag">стек ${fmtInt(t.start_stack)}</span>` : ""}
         ${t.is_monthly_final ? `<span class="tag gold">🏆 финал месяца · топ-${fmtInt(t.slots || 27)} рейтинга${t.final_confirmations_open ? " · подтверждения открыты" : ""}</span>` : ""}
+        ${t.is_quarterly_final ? '<span class="tag gold">Финал квартала</span>' : ""}
       </div>
       <div class="tBtns">
         <button class="ghost" type="button" data-act="regs" data-id="${t.id}">👥 Записались</button>
@@ -643,7 +644,7 @@ body.tournamentsPage #screenForm{margin-top:16px}
     const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(19, 0, 0, 0);
     $("fDate").value = toLocalInput(d.toISOString());
     $("fCardArt").value = "";
-    $("fMonthlyFinal").checked = false;
+    $("fFinalKind").value = "";
     $("fFinalMonth").value = "";
     syncFinalField();
     $("fBlueprint").value = blueprints[0]?.id || "";
@@ -670,7 +671,7 @@ body.tournamentsPage #screenForm{margin-top:16px}
     $("fDesc").value = t.description || "";
     $("fFeatures").value = (Array.isArray(t.features) ? t.features : []).join("\n");
     $("fCardArt").value = t.card_art || "";
-    $("fMonthlyFinal").checked = !!t.is_monthly_final;
+    $("fFinalKind").value = t.is_quarterly_final ? "quarterly" : t.is_monthly_final ? "monthly" : "";
     $("fFinalMonth").value = t.final_rating_month || "";
     syncFinalField();
     $("formTitle").textContent = "Правка турнира";
@@ -702,10 +703,12 @@ body.tournamentsPage #screenForm{margin-top:16px}
       description: $("fDesc").value.trim() || null,
       features: $("fFeatures").value.split("\n").map((s) => s.trim()).filter(Boolean),
       card_art: $("fCardArt").value || null,
-      is_monthly_final: $("fMonthlyFinal").checked,
+      is_monthly_final: $("fFinalKind").value === "monthly",
     };
     // Поле из 033 шлём только финалу: обычный турнир сохраняется и на базе без неё.
     if (payload.is_monthly_final) payload.final_rating_month = $("fFinalMonth").value || null;
+    const quarterly = $("fFinalKind").value === "quarterly";
+    if (quarterly || tours.some((t) => t.id === editId && t.is_quarterly_final)) payload.is_quarterly_final = quarterly;
 
     const btn = $("btnSave"); btn.disabled = true; btn.textContent = "Сохраняю…";
     try {
@@ -725,6 +728,8 @@ body.tournamentsPage #screenForm{margin-top:16px}
       // разных вечеров и список за столом стал бы мешаниной.
       $("formErr").textContent = /tournaments_room_uidx|duplicate key/i.test(msg)
         ? "Эта комната уже привязана к другому турниру."
+        : /is_quarterly_final/i.test(msg)
+          ? "Финал квартала доступен после миграции 041_quarterly_final.sql."
         : /is_monthly_final/i.test(msg)
           ? "В базе нет поля финала месяца — примени migrations/022_monthly_final.sql."
           : /final_rating_month/i.test(msg)
@@ -734,11 +739,14 @@ body.tournamentsPage #screenForm{margin-top:16px}
   }
 
   function syncFinalField() {
-    $("fFinalMonthWrap").style.display = $("fMonthlyFinal").checked ? "" : "none";
+    const kind = $("fFinalKind").value;
+    $("fFinalMonthWrap").style.display = kind === "monthly" ? "" : "none";
+    $("fCardArtWrap").style.display = kind ? "none" : "";
+    $("fQuarterHint").hidden = kind !== "quarterly";
   }
   // В финал проходит столько игроков, сколько мест: у Дойла это топ-27.
-  $("fMonthlyFinal").addEventListener("change", () => {
-    if ($("fMonthlyFinal").checked && (!editId || $("fSlots").value === "45")) $("fSlots").value = "27";
+  $("fFinalKind").addEventListener("change", () => {
+    if ($("fFinalKind").value === "monthly" && $("fSlots").value === "45") $("fSlots").value = "27";
     syncFinalField();
   });
 

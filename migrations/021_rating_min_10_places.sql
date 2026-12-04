@@ -22,6 +22,8 @@ with eligible as (
          greatest(100 * greatest(tr.entries, 1), sum(r.points)) as total
     from public.tournament_results tr
     join public.tournament_result_players r on r.result_id = tr.id
+   -- На чистой базе столбец rating_ko появится позже, в 040.
+   where (to_jsonb(tr)->>'rating_ko') is distinct from 'true'
    group by tr.id
   having sum(r.points) > 0
      and bool_and(r.place is not null and r.place >= 1)

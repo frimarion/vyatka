@@ -80,7 +80,7 @@
       <input id="playerSearch" type="search" placeholder="🔎 Поиск игрока" autocomplete="off"/>
       <select id="playerSort">
         <option value="games">Сортировка: турниров</option>
-        <option value="points">Очки призовой зоны</option>
+        <option value="points">Очки рейтинга</option>
         <option value="wins">Победы</option>
         <option value="ko">Нокауты</option>
         <option value="avgPlace">Среднее место</option>
@@ -164,7 +164,7 @@
   <div class="modalCard" style="width:min(520px,100%);max-height:90vh;overflow:auto">
     <h2>Нокауты в турнире</h2>
     <div class="sub" id="koMeta" style="margin-bottom:10px">—</div>
-    <div class="muted" style="margin-bottom:10px">Правит только число нокаутов в сохранённом отчёте. Очки за места не меняются. Если потом пересохранить отчёт из комнаты, значения придут из неё заново.</div>
+    <div class="muted" style="margin-bottom:10px">Исправление обновляет число нокаутов и очки за них в турнирах с новой системой. При пересохранении отчёта значения подтянутся из комнаты.</div>
     <div id="koRows" class="list"></div>
     <div class="err" id="koErr" style="margin-top:8px"></div>
     <div class="btnrow" style="margin-top:14px">
@@ -433,6 +433,7 @@
   $("koSave").onclick = async () => {
     $("koErr").textContent = "";
     const changes = [];
+    const pointsPerKo = results.find((r) => r.id === koResultId)?.rating_ko ? window.VP.PT_KO : 0;
     for (const inp of $("koRows").querySelectorAll("[data-rp]")) {
       const v = Number(inp.value);
       if (!Number.isInteger(v) || v < 0 || v > 999) { $("koErr").textContent = "Нокауты — целое число от 0"; return; }
@@ -443,7 +444,7 @@
     $("koSave").disabled = true;
     try {
       for (const c of changes) {
-        const { error } = await sb.from(TBL.resultPlayers).update({ ko: c.ko }).eq("id", c.id);
+        const { error } = await sb.from(TBL.resultPlayers).update({ ko: c.ko, ko_pts: c.ko * pointsPerKo }).eq("id", c.id);
         if (error) throw error;
       }
       closeKo();

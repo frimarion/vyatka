@@ -46,6 +46,12 @@ const zeros = rpc({...db, tournament_result_players: [
 assert.equal(zeros.map(r => r.name + ':' + r.rank).join(), 'Vera:1,Anna:2,Boris:3');
 console.log('Rating — checks passed');
 
+const withKoPoints = {...db, tournament_result_players: db.tournament_result_players.map(r =>
+  r.result_id === 1 && r.name === 'Two' ? {...r, points: 0, ko: 2, ko_pts: 40} : r)};
+const knockoutLeader = rpc(withKoPoints, {p_period: 'month'}).data[0];
+assert.equal(knockoutLeader.player_id, 2);
+assert.equal(knockoutLeader.points, 40);
+
 // Half-open month intervals use Moscow midnight, including the year boundary.
 const dates = ['2024-12-31T20:59:59Z', '2024-12-31T21:00:00Z', '2025-01-31T20:59:59Z', '2025-01-31T21:00:00Z'];
 const archiveDb = {...db, tournament_results: dates.map((played_at, i) => ({id: i, played_at})),

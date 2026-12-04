@@ -66,6 +66,7 @@
     }
     ranked.forEach((p, i) => { p.bustOrder = ranked.length - i; });
     VP.computeStatsFromPlayers(st);
+    if (st.seating) VP.seatWaitingPlayers(st);
     if (JSON.stringify(st.players) === JSON.stringify(original.players)) throw new Error('Изменений нет.');
     return st;
 

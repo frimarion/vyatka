@@ -225,7 +225,7 @@
   <section id="screenRating" class="card collapsible" style="display:none">
     <div class="cardHead"><h2>Призовая зона</h2><span class="tag" id="ratingState">выключена</span><button class="cardToggle" type="button">▶</button></div>
     <div class="cardBody">
-    <div class="sub mHint" style="margin-bottom:10px">Очки рейтинга: вход = 100 очков, весь банк идёт по местам — ноки в рейтинге не учитываются. Показывается на дисплее. Гарантия 0 — без гарантии.</div>
+    <div class="sub mHint" style="margin-bottom:10px">80 очков с каждого входа идут на призовые места. За каждый нокаут игрок получает 20 очков. Гарантия 0 — без гарантии.</div>
     <!-- Поле и кнопки на одной линии: раньше длинная подпись переносилась
          в четыре строки, и кнопки стояли выше поля. -->
     <div class="ratingCtrls">
@@ -271,8 +271,24 @@
     <div class="cardBody">
     <div class="btnrow" style="margin-bottom:10px">
       <button id="btnPlayerAdd" type="button">+ Игрок</button>
+      <button id="btnSeatingToggle" class="ghost" type="button" aria-expanded="false" aria-controls="seatingPanel">Рассадка</button>
       <button id="btnImportToggle" class="ghost" type="button">Импорт списка</button>
     </div>
+    <section id="seatingPanel" class="seatingPanel" aria-labelledby="seatingTitle" hidden>
+      <h3 id="seatingTitle">Рассадка</h3>
+      <div class="seatingControls">
+        <div class="field">
+          <label for="seatingTableCount">Столов</label>
+          <select id="seatingTableCount">
+            <option value="1">1</option><option value="2" selected>2</option><option value="3">3</option>
+            <option value="4">4</option><option value="5">5</option>
+          </select>
+        </div>
+        <button id="btnDrawSeating" type="button">Рассадить</button>
+      </div>
+      <p id="seatingStatus" class="muted" role="status"></p>
+      <div id="seatingTables" class="seatingTables"></div>
+    </section>
     <div id="importBox" style="display:none;margin-bottom:12px">
       <div class="sub mHint">Нумерованный список из Telegram — по игроку в строке («1.», «1)», «1️⃣»).</div>
       <textarea id="playersImportText" spellcheck="false" style="min-height:130px;margin-top:8px"></textarea>
@@ -542,9 +558,9 @@
   const {
     clampInt, fmtInt, fmtTime, nowMs, escHtml, normName, keyName, initials, avatarHtml,
     withPlural,
-    normalizeState, initialState, computeStatsFromPlayers, recomputePlaces,
+    normalizeState, initialState, computeStatsFromPlayers, recomputePlaces, TABLE_COUNTS, seatWaitingPlayers,
     nextBustOrder, rollbackBustKo, calcEntries, calcAvg, calcTotalChips,
-    curLevel, playLevelNum, calcPayouts, calcPresent, recalcRating,
+    curLevel, playLevelNum, recalcRating,
     T, isOnBreak, breakRemainingSec, remainingSec, advanceExpiredLevels,
     genRoomId, PRESETS, buildTelegramPost, parseResultsPost, applyResults, mergePlayers, NF,
     searchVariants,
@@ -649,21 +665,27 @@
   const setSync = (x) => { $("syncText").textContent = `sync: ${x}`; };
 
   // ── Хранилище: та же таблица rooms, что у Дойла ───────────────────────────
-  async function loadStateFresh() {
-    const { data, error } = await sb.from(TBL.rooms).select("state").eq("room_id", roomId).maybeSingle();
+  async function loadRoomFresh(targetRoom = roomId) {
+    const { data, error } = await sb.from(TBL.rooms).select("state, updated_at").eq("room_id", targetRoom).maybeSingle();
     if (error) throw new Error(`Ошибка загрузки: ${error.message}`);
-    if (!data) throw new Error(`Комната «${roomId}» не найдена`);
-    return normalizeState(data.state);
+    if (!data) throw new Error(`Комната «${targetRoom}» не найдена`);
+    return data;
   }
+  async function loadStateFresh() { return normalizeState((await loadRoomFresh()).state); }
 
-  async function saveState(next) {
+  async function saveState(next, previous, targetRoom = roomId) {
     if (!isAdmin() && !isOperator()) throw new Error("Нет доступа");
     // Метка записи — дисплей отбрасывает по ней состояния, доехавшие с опозданием.
     next._savedAt = Math.max(nowMs(), (Number(next._savedAt) || 0) + 1);
-    const { error } = await sb.from(TBL.rooms).update({ state: next }).eq("room_id", roomId);
+    const update = sb.from(TBL.rooms).update({ state: next }).eq("room_id", targetRoom);
+    if (previous.updated_at == null) update.is("updated_at", null);
+    else update.eq("updated_at", previous.updated_at);
+    const { data, error } = await update.select("room_id").maybeSingle();
     if (error) throw error;
+    if (!data) return false;
     // Мгновенный пуш на дисплей — быстрее, чем эхо postgres_changes.
     realtimeChannel?.send({ type: "broadcast", event: "timer_state", payload: {} });
+    return true;
   }
 
   // Мьютекс на запись: степперы, автотик и кнопки правят одно и то же состояние.
@@ -671,11 +693,17 @@
     const run = saveQueue.then(async () => {
       saveInFlight = true;
       try {
-        const fresh = await loadStateFresh();
-        const next = normalizeState(mutator(structuredClone(fresh)) || fresh);
-        await saveState(next);
-        state = next; renderAll(); setSync("saved");
-        setTimeout(() => { if ($("syncText").textContent.includes("saved")) setSync("ok"); }, 600);
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const room = await loadRoomFresh();
+          const fresh = normalizeState(room.state);
+          const next = normalizeState(mutator(structuredClone(fresh)) || fresh);
+          seatWaitingPlayers(next);
+          if (!(await saveState(next, room))) continue;
+          state = next; renderAll(); setSync("saved");
+          setTimeout(() => { if ($("syncText").textContent.includes("saved")) setSync("ok"); }, 600);
+          return;
+        }
+        throw new Error("Комнату обновил другой ведущий. Повтори действие.");
       } finally { saveInFlight = false; }
     });
     // В очереди держим всегда успешный промис: отклонённый глушит все следующие записи.
@@ -1017,11 +1045,13 @@
       // а ради уже набранного списка привязку обычно и делают.
       const list = await fetchRegPlayers(tid);
       if (list.length) {
-        const { data: roomRow } = await sb.from(TBL.rooms).select("state").eq("room_id", rid).maybeSingle();
-        if (roomRow) {
+        let imported = false;
+        for (let attempt = 0; attempt < 3 && !imported; attempt++) {
+          const roomRow = await loadRoomFresh(rid);
           const st = mergePlayers(normalizeState(roomRow.state) || initialState(), list, "add");
-          await sb.from(TBL.rooms).update({ state: st }).eq("room_id", rid);
+          imported = await saveState(seatWaitingPlayers(st), roomRow, rid);
         }
+        if (!imported) throw new Error("Турнир привязан. Комната изменилась, поэтому список нужно загрузить из вкладки «Игроки».");
       }
       await renderLinkRoom(rid);
       await loadRooms();
@@ -1125,7 +1155,7 @@
   async function findLinkedTournament() {
     if (!roomId) return null;
     const { data, error } = await sb.from(TBL.tournaments)
-      .select("id, name, date, entry_fee, registered_count").eq("room_id", roomId).maybeSingle();
+      .select("id, name, date, status, entry_fee, registered_count").eq("room_id", roomId).maybeSingle();
     if (error) throw error;
     return data || null;
   }
@@ -1428,12 +1458,8 @@
     const guar = clampInt($("ratingGuarantee").value, 0);
     try {
       await saveWithReload((st) => {
-        const ent = calcEntries(st) || 1;
-        const res = calcPayouts(ent, 0.8, guar, calcPresent(st));
-        st.rating = { isActive: true, entries: ent, r: 0.8, guarantee: guar,
-          P: res.P, TOTAL: res.TOTAL, KO_POOL: res.KO_POOL, ITM_POOL: res.ITM_POOL,
-          payouts: res.payouts, calculatedAt: new Date().toISOString(), autoShown: true };
-        return st;
+        st.rating = { isActive: true, r: 0.8, guarantee: guar, autoShown: true };
+        return recalcRating(st);
       });
       DIRTY.delete("ratingGuarantee");
     } catch (e) {}
@@ -1877,6 +1903,82 @@
   window._vp = { togglePresent, addReentry, setAddon, bustPlayer, undoBust, fixBust, reentryPlayer, removePlayer,
     payTariff, payFreeEntry, payClear };
 
+  let seatingDraft = null, seatingBusy = false, seatingMarkup = "";
+  $("btnSeatingToggle").onclick = () => {
+    const panel = $("seatingPanel");
+    panel.hidden = !panel.hidden;
+    $("btnSeatingToggle").setAttribute("aria-expanded", String(!panel.hidden));
+    if (!panel.hidden) renderSeating();
+  };
+  $("seatingTableCount").onchange = (event) => { seatingDraft = Number(event.target.value); };
+  $("btnDrawSeating").onclick = async () => {
+    if (seatingBusy) return;
+    const tableCount = Number($("seatingTableCount").value);
+    const redraw = !!state.seating;
+    seatingBusy = true;
+    renderSeating();
+    try {
+      if (redraw && !(await confirm2("Рассадить заново?", "Все игроки в игре получат новые назначения столов."))) return;
+      await saveWithReload((fresh) => {
+        if (fresh.tournament?.finishedAt) throw new Error("Турнир уже завершён.");
+        if (fresh.seating && !redraw) throw new Error("Другой ведущий уже провёл рассадку. Обнови комнату.");
+        if (!fresh.players.some((p) => p.present && p.status !== "busted")) throw new Error("Отметь пришедших игроков.");
+        return seatWaitingPlayers(fresh, tableCount, true);
+      });
+      seatingDraft = null;
+    } catch (e) {} finally { seatingBusy = false; renderSeating(); }
+  };
+  $("seatingTables").onchange = async (event) => {
+    const select = event.target.closest("select[data-seat-player]");
+    if (!select || seatingBusy) return;
+    const name = select.dataset.seatPlayer;
+    const table = Number(select.value);
+    seatingBusy = true;
+    renderSeating();
+    try {
+      await saveWithReload((fresh) => {
+        if (fresh.tournament?.finishedAt) throw new Error("Турнир уже завершён.");
+        const player = findPlayer(fresh, name);
+        if (!player?.present || player.status === "busted") throw new Error("Игрок больше не в игре.");
+        if (!TABLE_COUNTS.includes(table) || !(table <= fresh.seating?.tableCount)) throw new Error("Этот стол больше не используется.");
+        player.seatTable = table;
+        return fresh;
+      });
+    } catch (e) {} finally {
+      seatingBusy = false;
+      renderSeating();
+      [...$("seatingTables").querySelectorAll("select")].find((item) => item.dataset.seatPlayer === name)?.focus();
+    }
+  };
+
+  function renderSeating() {
+    if ($("seatingPanel").hidden) return;
+    const players = state.players.filter((p) => p.present && p.status !== "busted");
+    const count = state.seating?.tableCount;
+    const tables = TABLE_COUNTS.filter((n) => n <= count);
+    const active = tables.length > 0;
+    const locked = seatingBusy || !!state.tournament.finishedAt;
+    $("seatingTableCount").value = String(seatingDraft ?? (active ? count : 2));
+    $("seatingTableCount").disabled = locked;
+    $("btnDrawSeating").disabled = locked || !players.length;
+    $("btnDrawSeating").textContent = active ? "Рассадить заново" : "Рассадить";
+    const seated = players.filter((p) => tables.includes(p.seatTable)).length;
+    const status = active ? `За столами ${seated} из ${players.length}`
+      : players.length ? "Выбери число столов и рассади пришедших игроков." : "Отметь пришедших игроков в списке ниже.";
+    if ($("seatingStatus").textContent !== status) $("seatingStatus").textContent = status;
+    const markup = tables.map((table) => {
+      const list = players.filter((p) => p.seatTable === table).sort((a, b) => a.name.localeCompare(b.name, "ru"));
+      return `<section class="seatingTable" aria-label="Стол ${table}">
+        <h4>Стол ${table} <span class="muted">${withPlural(list.length, "игрок", "игрока", "игроков")}</span></h4>
+        ${list.length ? `<ul>${list.map((p) => `<li><span>${escHtml(p.name)}</span>
+          <select data-seat-player="${escHtml(p.name)}" aria-label="Стол игрока ${escHtml(p.name)}" ${locked ? "disabled" : ""}>
+            ${tables.map((n) => `<option value="${n}" ${n === table ? "selected" : ""}>Стол ${n}</option>`).join("")}
+          </select></li>`).join("")}</ul>` : '<p class="muted">Свободен</p>'}
+      </section>`;
+    }).join("");
+    if (seatingMarkup !== markup) { $("seatingTables").innerHTML = markup; seatingMarkup = markup; }
+  }
+
   function renderPlayers() {
     const box = $("playersList");
     const players = state?.players || [];
@@ -1919,11 +2021,12 @@
            <button class="tiny ghost" type="button" onclick="_vp.undoBust(${j})" title="Отменить вылет">Отменить</button>`
         : `<button class="tiny" type="button" onclick="_vp.bustPlayer(${j})" ${p.present ? "" : "disabled"}>Вылетел</button>`;
       const ko = (busted || p.ko) ? `<div class="pcKo"><span class="pcLbl">${p.place ? `Место ${p.place} · KO` : "KO"}</span><b>${clampInt(p.ko ?? 0, 0)}</b></div>` : "";
+      const seat = p.seatTable <= state.seating?.tableCount ? `<span class="pcSeat">Стол ${p.seatTable}</span>` : "";
       return `<div class="pc${p.present ? " present" : ""}${busted ? " busted" : ""}">
         <div class="pcTop">
           <span class="pcIdx">#${idx + 1}</span>
           ${avatarHtml(p.name, p.photo_url || photoById.get(p.player_id))}
-          <div class="pcName"><span class="pcNick">${escHtml(p.name)}</span>${newcomerTag(levelById.get(p.player_id))}</div>
+          <div class="pcName"><span class="pcNick">${escHtml(p.name)}</span>${seat}${newcomerTag(levelById.get(p.player_id))}</div>
           ${statusEl}
         </div>
         <div class="pcRow">
@@ -2306,7 +2409,7 @@
     if (!present.length) throw new Error("Нет пришедших игроков для отчёта");
 
     const linked = await findLinkedTournament();
-    const snap = window.VPCrm.snapshotFromState(st, { roomId, tournamentId: linked?.id ?? null });
+    const snap = window.VPCrm.snapshotFromState(st, { roomId, tournamentId: linked?.id ?? null, alreadyPast: linked?.status === "past" });
     const { data: { user } } = await sb.auth.getUser();
 
     // Шапка перезаписывается по report_key: вечер сохраняют и посреди турнира,
@@ -2376,7 +2479,7 @@
         const { data: room, error: readError } = await sb.from(TBL.rooms).select("state").eq("room_id", roomId).single();
         if (readError) throw readError;
         const fresh = normalizeState(structuredClone(room.state));
-        const snap = window.VPCrm.completionSnapshot(fresh, { roomId, tournamentId: linked.id });
+        const snap = window.VPCrm.completionSnapshot(fresh, { roomId, tournamentId: linked.id, alreadyPast: linked.status === "past" });
         const ok = await confirm2(fresh.tournament?.finishedAt ? "Пересохранить итоги?" : "Завершить турнир?",
           `«${linked.name}» · игроков: ${snap.players.length}. Оплачено: ${fmtInt(snap.result.paid)} ₽. Долг: ${fmtInt(snap.result.debt)} ₽. `
           + "Отчёт по оплатам сохранится в CRM, результаты появятся в приложении, запись закроется и таймер остановится."
@@ -2885,7 +2988,7 @@
   function renderRating() {
     const r = state?.rating;
     const active = !!r?.isActive && Array.isArray(r?.payouts) && r.payouts.length;
-    $("ratingState").textContent = active ? `${withPlural(r.P, "место", "места", "мест")} · ${withPlural(r.TOTAL, "очко", "очка", "очков")}` : "выключена";
+    $("ratingState").textContent = active ? `${withPlural(r.P, "место", "места", "мест")} · ${withPlural(r.ITM_POOL ?? r.TOTAL, "очко", "очка", "очков")} за места` : "выключена";
     $("ratingState").className = active ? "tag ok" : "tag";
     if (!active) { $("ratingPreview").innerHTML = '<div class="muted">Нажми «Рассчитать» — призовая зона появится на дисплее.</div>'; return; }
     $("ratingPreview").innerHTML = r.payouts.map((pts, i) => {
@@ -2942,6 +3045,7 @@
     safe(renderKpis, "kpis");
     safe(renderCounters, "counters");
     safe(renderPlayers, "players");
+    safe(renderSeating, "seating");
     safe(renderPayments, "payments");
     safe(renderRating, "rating");
     safe(renderInfoState, "infoState");

@@ -153,6 +153,45 @@ const sql = (name) => fs.readFileSync(path.join(__dirname, '../migrations', name
     await respond(3, true);
 
     console.log('Monthly final — checks passed');
+
+    // Поля опубликованных результатов и профиля, которые читает 041.
+    await db.exec(`
+      alter table tournaments add column card_art text;
+      alter table tournament_results add column name text;
+      alter table tournament_result_players add column id bigserial,
+        add column entries integer not null default 1, add column ko_pts integer not null default 0;
+      create function public.vp_player_level(bigint) returns json language sql as $$ select '{}'::json $$;
+      create table public.vp_xp_ledger(player_id bigint, grp text, at timestamptz, title text, xp integer, kind text, n integer);
+      create function public._vp_helper(text) returns bigint language sql as $$ select $1::bigint $$;
+    `);
+    await db.exec(sql('041_quarterly_final.sql'));
+    await db.exec(sql('041_quarterly_final.sql'));
+    await db.exec(`
+      insert into tournaments (id, name, date, status, slots, is_quarterly_final)
+      values (4, 'Quarter final', '2026-09-26 16:00+00', 'open', 18, true);
+      insert into tournament_results (id, tournament_id, played_at, name)
+      values (4, 4, '2026-09-26 20:00+00', 'Quarter final');
+      insert into tournament_result_players (result_id, player_id, name, name_key, points, place, ko, ko_pts)
+      values (4, 6, 'P6', 'p6', 1500, 1, 2, 40), (4, 5, 'P5', 'p5', 900, 2, 0, 0);
+    `);
+    await A.rejects(db.query("select vp_app_register('6', 4)"), /quarterly_registration_closed/);
+    await A.rejects(db.query("select vp_app_helper_set_reg('6', 4, 5, true)"), /quarterly_registration_closed/);
+    await A.rejects(db.exec('update tournaments set is_monthly_final = true where id = 4'), /tournaments_one_final_kind/);
+    A.deepEqual((await db.query('select * from vp_final_roster(4)')).rows, [], 'no monthly qualification');
+    await db.exec("insert into registrations (tournament_id, player_id, status) values (4, 6, 'registered')");
+    const own = async () => (await db.query("select vp_app_me('6') as profile")).rows[0].profile;
+    const profile = async (id) => (await db.query('select vp_app_player_public($1) as profile', [id])).rows[0].profile;
+    A.equal((await own()).quarterly_champion, false);
+    await db.exec("update tournaments set status = 'past' where id = 4");
+    A.equal((await own()).quarterly_champion, true);
+    A.equal((await profile(6)).history[0].is_quarterly_final, true);
+    A.equal((await profile(6)).quarterly_champion, true);
+    A.equal((await profile(5)).quarterly_champion, false);
+    A.deepEqual((await db.query("select player_id::int from vp_app_rating('2026-09')")).rows, rating);
+    await db.exec('update tournament_result_players set place = 3 - place where result_id = 4');
+    A.equal((await own()).quarterly_champion, false);
+    A.equal((await profile(5)).quarterly_champion, true);
+    console.log('Quarterly final — manual roster, rating exclusion, champion and corrected results passed');
   } finally {
     await db.close();
   }
