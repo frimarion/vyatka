@@ -3436,8 +3436,8 @@ document.addEventListener("touchmove", e => {
 
   // ── Старт ──────────────────────────────────────────────────────────────────
   (async function boot() {
+    window.syncServerClock?.();
     try {
-      await window.syncServerClock?.();
       await loadTours();
     } catch (e) {
       $("scrBoot").innerHTML = `<div class="gate"><div>
