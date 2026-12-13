@@ -1,13 +1,20 @@
-// Пока путь один: собственный origin на своём VPS. У Дойла запасных хостов
-// три, и появились они не от хорошей жизни — по одному на каждый случай, когда
-// ТСПУ придушил очередной адрес. Вятке второй путь тоже понадобится, но
-// заводить его имеет смысл, когда основной поработает и станет видно, где
-// именно рвётся; список и failover ниже к этому уже готовы.
+// Три независимых пути к одному и тому же бэкенду (схема из Дойла):
+// - прямой API на Timeweb VPS — основной для РФ, таймера и realtime (websocket);
+// - PHP-прокси /sb на самом сайте (reg.ru) — спасает на мобильном интернете,
+//   когда ТСПУ урывками рвёт TLS с API-сервером, а соединение с сайтом уже открыто;
+// - gw через Cloudflare — быстрый путь при VPN и из-за границы.
 window.SUPABASE_HOSTS = [
-  "https://api.vyatkapoker.ru"   // свой Supabase, nginx → Kong на 127.0.0.1:8000
+  "https://api.vyatkapoker.ru",  // свой Supabase напрямую — основной для таймера и админки
+  "https://vyatkapoker.ru/sb",   // PHP-прокси на самом сайте (sb/): резерв при обрывах TLS на мобильном
+  "https://gw.vyatkapoker.ru"    // тот же бэкенд через Cloudflare — быстрый путь при VPN / из-за границы
 ];
+// Стартовый хост — всегда прямой: по нему createClient поднимает websocket (realtime),
+// а через PHP-прокси тот не ходит. Обычные запросы sbFetchFailover переключает сам.
 window.SUPABASE_URL = (() => {
-  try { const s = localStorage.getItem('vp_sb_host'); if (window.SUPABASE_HOSTS.includes(s)) return s; } catch(_){}
+  try {
+    const s = localStorage.getItem('vp_sb_host2');
+    if (window.SUPABASE_HOSTS.includes(s) && !s.endsWith('/sb') && !s.includes('//gw.')) return s;
+  } catch(_){}
   return window.SUPABASE_HOSTS[0];
 })();
 // ANON_KEY из `node deploy/gen-keys.mjs` — тот же, что уехал в /opt/vyatka/.env.
@@ -93,6 +100,7 @@ window.syncServerClock = async function(){
   }catch(_){ return false; }
 };
 
+window.__sbHostBadUntil = {};
 window.sbFetchFailover = async function(input, init) {
   init = init || {};
   const urlStr = (typeof input === 'string') ? input : (input && input.url) || '';
@@ -100,34 +108,93 @@ window.sbFetchFailover = async function(input, init) {
   if (!curHost) return fetch(input, init);            // not one of our hosts — passthrough
   const path = urlStr.slice(curHost.length);
   const method = (init.method || (typeof input !== 'string' && input.method) || 'GET').toUpperCase();
-  const isWrite = method !== 'GET' && method !== 'HEAD';
-  const timeoutMs = isWrite ? 15000 : 6000;
-  const order = [window.SUPABASE_URL, ...window.SUPABASE_HOSTS.filter(h => h !== window.SUPABASE_URL)];
+  // Вход по паролю и обновление сессии повторять на другом хосте безопасно:
+  // лишний выданный токен ничего не меняет. Иначе вход с мобильного висел 15 с
+  // на зависшем хосте и падал, не попробовав остальные.
+  const retryable = /^\/auth\/v1\/token\b|^\/rest\/v1\/rpc\/server_time_ms\b/.test(path);
+  const isWrite = method !== 'GET' && method !== 'HEAD' && !retryable;
+  const timeoutMs = isWrite ? 15000 : 8000;
+  await window.__sbHostPick;
+  // Хост, не ответивший хоть раз, минуту стоит в конце очереди: мобильная сеть
+  // замораживает соединение с одним из хостов, и браузер шлёт туда следующие запросы.
+  const now = Date.now(), bad = window.__sbHostBadUntil;
+  const all = [window.SUPABASE_URL, ...window.SUPABASE_HOSTS.filter(h => h !== window.SUPABASE_URL)];
+  const order = [...all.filter(h => !(bad[h] > now)), ...all.filter(h => bad[h] > now)];
   let lastErr;
   for (let i = 0; i < order.length; i++) {
     const base = order[i];
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), timeoutMs);
+    // Замороженное соединение не отдаёт даже заголовки — повторяемый запрос бросаем раньше
+    const tHead = isWrite ? null : setTimeout(() => ctrl.abort(), 4000);
     try {
       const resp = await fetch(base + path, { ...init, signal: ctrl.signal });
+      clearTimeout(tHead);
       const buf = await resp.arrayBuffer();           // read body under the same timeout
       clearTimeout(t);
       const h = new Headers(resp.headers);
       h.delete('content-encoding'); h.delete('content-length');  // body is already decoded
-      if (base !== window.SUPABASE_URL) { window.SUPABASE_URL = base; try { localStorage.setItem('vp_sb_host', base); } catch(_){} }
+      if (base !== window.SUPABASE_URL) {
+        window.SUPABASE_URL = base;
+        if (!base.includes('//gw.')) { try { localStorage.setItem('vp_sb_host2', base); } catch(_){} }
+      }
       // Null-body statuses (204/205/304/101/103) forbid ANY body — even an empty buffer throws
       // "Response with null body status cannot have body". PostgREST returns 204 on writes.
       const nullBody = [101, 103, 204, 205, 304].includes(resp.status);
       return new Response(nullBody ? null : buf, { status: resp.status, statusText: resp.statusText, headers: h });
     } catch(e) {
-      clearTimeout(t);
+      clearTimeout(t); clearTimeout(tHead);
       lastErr = e;
       const isAbort = e && e.name === 'AbortError';   // our timeout fired (throttled/hung)
       const isNetwork = e instanceof TypeError;        // never connected (blocked / DNS)
       if (!isAbort && !isNetwork) throw e;             // real HTTP/business error — authoritative
+      bad[base] = Date.now() + 60000;
+      if (base === window.SUPABASE_URL) {
+        const next = window.SUPABASE_HOSTS.find(h => h !== base && !(bad[h] > Date.now()));
+        if (next) window.SUPABASE_URL = next;
+      }
       if (isWrite && isAbort) throw e;                 // never retry a write that timed out mid-flight
       // else: try the next host
     }
   }
   throw lastErr || new Error('all_endpoints_unreachable');
 };
+
+// Выбор хоста при загрузке: спрашиваем все пути (включая Cloudflare gw) одновременно
+// через net_probe(40000) (~23 КБ в gzip, выше 16 КБ порога ТСПУ).
+// В РФ без VPN gw упирается в ТСПУ, а основной (первый) отвечает быстрее 1,5 с и берётся
+// сразу; с VPN gw отдаёт 23 КБ быстрее прямых РФ-хостов и забирает запросы на сессию.
+window.__sbHostPick = (() => {
+  const racers = window.SUPABASE_HOSTS.slice();
+  const preferred = racers[0];
+  const ctrls = racers.map(() => new AbortController());
+  const answered = new Set();
+  return new Promise(resolve => {
+    let fallback = null, waited = false, preferredDown = false, failed = 0, settled = false;
+    const choose = base => {
+      if (settled) return;
+      settled = true;
+      racers.forEach(h => { if (!answered.has(h)) window.__sbHostBadUntil[h] = Date.now() + 60000; });
+      if (base) window.SUPABASE_URL = base;
+      resolve();
+    };
+    setTimeout(() => { waited = true; if (fallback) choose(fallback); }, 1500);
+    setTimeout(() => choose(fallback), 4500);
+    racers.forEach((base, i) => {
+      fetch(base + '/rest/v1/rpc/net_probe', {
+        method: 'POST', cache: 'no-store', signal: ctrls[i].signal,
+        headers: { 'apikey': window.SUPABASE_ANON_KEY, 'Authorization': 'Bearer ' + window.SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
+        body: '{"p_size":40000}'
+      }).then(r => r.ok ? r.text() : Promise.reject(r.status)).then(txt => {
+        if (!txt || txt.length < 20000) throw new Error('short_probe');
+        answered.add(base);
+        if (base === preferred) return choose(base);
+        if (!fallback) fallback = base;
+        if (waited || preferredDown) choose(fallback);
+      }).catch(() => {
+        if (base === preferred) { preferredDown = true; if (fallback) choose(fallback); }
+        if (++failed === racers.length) choose(null);
+      });
+    });
+  }).finally(() => ctrls.forEach(c => c.abort()));
+})();

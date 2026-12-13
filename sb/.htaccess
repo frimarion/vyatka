@@ -1,0 +1,12 @@
+# Всё под /sb/ отдаём прокси index.php (см. комментарий в нём).
+# Apache не передаёт PHP заголовок Authorization — без него токен игрока или
+# админа терялся и запросы шли в базу анонимно. CGIPassAuth или E= возвращают его.
+<IfModule mod_version.c>
+  <IfVersion >= 2.4.13>
+    CGIPassAuth On
+  </IfVersion>
+</IfModule>
+RewriteEngine On
+RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteRule ^ index.php [L]
