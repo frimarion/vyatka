@@ -108,10 +108,17 @@ window.sbFetchFailover = async function(input, init) {
   if (!curHost) return fetch(input, init);            // not one of our hosts — passthrough
   const path = urlStr.slice(curHost.length);
   const method = (init.method || (typeof input !== 'string' && input.method) || 'GET').toUpperCase();
-  // Вход по паролю и обновление сессии повторять на другом хосте безопасно:
-  // лишний выданный токен ничего не меняет. Иначе вход с мобильного висел 15 с
-  // на зависшем хосте и падал, не попробовав остальные.
-  const retryable = /^\/auth\/v1\/token\b|^\/rest\/v1\/rpc\/server_time_ms\b/.test(path);
+  // Читающие RPC, вход и обновление токена идут через POST, но ничего не ломают
+  // при повторе на запасном хосте. Без этого списка зависший хост держал бы
+  // загрузку профиля/рейтинга/входа 15 с и падал, не попробовав другие пути.
+  const READ_RPCS = new Set([
+    'server_time_ms', 'net_probe', 'try_acquire_room_lock',
+    'vp_app_me', 'vp_app_rating', 'vp_app_player_public', 'vp_app_helper_search',
+    'vp_display_rooms', 'vp_final_roster', 'vp_final_excluded',
+    'vp_levels_for', 'vp_operator_rooms', 'vp_room_players'
+  ]);
+  const rpcName = path.match(/^\/rest\/v1\/rpc\/([^?]+)(?:\?|$)/)?.[1];
+  const retryable = /^\/auth\/v1\/token\b/.test(path) || (rpcName && READ_RPCS.has(rpcName));
   const isWrite = method !== 'GET' && method !== 'HEAD' && !retryable;
   const timeoutMs = isWrite ? 15000 : 8000;
   await window.__sbHostPick;
@@ -132,6 +139,16 @@ window.sbFetchFailover = async function(input, init) {
       clearTimeout(tHead);
       const buf = await resp.arrayBuffer();           // read body under the same timeout
       clearTimeout(t);
+      // 502/503/504 от /sb-прокси или 520–526 от Cloudflare — хост недоступен, пробуем следующий.
+      const isGatewayErr = resp.status === 502 || resp.status === 503 || resp.status === 504 || (resp.status >= 520 && resp.status <= 526);
+      if (!isWrite && isGatewayErr && i < order.length - 1) {
+        bad[base] = Date.now() + 60000;
+        if (base === window.SUPABASE_URL) {
+          const next = window.SUPABASE_HOSTS.find(h => h !== base && !(bad[h] > Date.now()));
+          if (next) window.SUPABASE_URL = next;
+        }
+        continue;
+      }
       const h = new Headers(resp.headers);
       h.delete('content-encoding'); h.delete('content-length');  // body is already decoded
       if (base !== window.SUPABASE_URL) {
