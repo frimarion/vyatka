@@ -268,3 +268,75 @@ if (typeof window.addEventListener === 'function') {
 if (typeof navigator !== 'undefined' && navigator.connection && typeof navigator.connection.addEventListener === 'function') {
   navigator.connection.addEventListener('change', window.resetNetworkHost);
 }
+
+// ── Диагностика связи (net_probe_log, миграция 042_net_probe.sql) ─────────────
+// Раз в 6 часов замеряем каждый API-хост по очереди (TTFB и скорость 20 КБ) и шлём
+// результат в net_probe_log (RPC report_net_probe): по нему видно, у каких операторов
+// и сетей какой хост душится. Профиль игрока не используется, device_id случайный.
+const VP_NETPROBE_EVERY_MS = 6 * 3600 * 1000;
+async function _vpNetProbeHost(base) {
+  const host = base.replace(/^https:\/\//, '').replace(/\.vyatkapoker\.ru$/, '').replace(/^vyatkapoker\.ru/, '') || base;
+  const res = { host, ok: false };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 10000);
+  const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  const nowMs = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  try {
+    const r = await fetch(base + '/rest/v1/rpc/net_probe', {
+      method: 'POST', cache: 'no-store', signal: ctrl.signal,
+      headers: { 'apikey': window.SUPABASE_ANON_KEY, 'Authorization': 'Bearer ' + window.SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ p_size: 20000 })
+    });
+    res.status = r.status;
+    res.ttfb = Math.round(nowMs() - t0);
+    const text = await r.text();
+    res.total = Math.round(nowMs() - t0);
+    res.bytes = text.length;
+    res.ok = r.ok;
+  } catch (e) {
+    res.total = Math.round(nowMs() - t0);
+    res.err = e && e.name === 'AbortError' ? 'timeout' : 'network';
+  } finally { clearTimeout(timer); }
+  return res;
+}
+
+window.vpNetProbe = async function(tg) {
+  try {
+    const last = Number(localStorage.getItem('vp_netprobe_t') || 0);
+    if (Date.now() - last < VP_NETPROBE_EVERY_MS) return false;
+    localStorage.setItem('vp_netprobe_t', String(Date.now()));
+  } catch (_) { return false; }
+  try {
+    await window.__sbHostPick;
+    let dev = null;
+    try {
+      dev = localStorage.getItem('vp_device_id');
+      if (!dev) { dev = Math.random().toString(36).slice(2, 12) + Date.now().toString(36); localStorage.setItem('vp_device_id', dev); }
+    } catch (_) {}
+    const results = [];
+    for (const h of window.SUPABASE_HOSTS) results.push(await _vpNetProbeHost(h));
+    const c = (typeof navigator !== 'undefined' && navigator.connection) || {};
+    const payload = {
+      device_id: dev, active_host: window.SUPABASE_URL, results,
+      platform: tg?.platform || (tg ? 'tg' : 'web'), tg_version: tg?.version || null,
+      conn_type: c.type || null, conn_eff: c.effectiveType || null, downlink: c.downlink ?? null
+    };
+    let pending = [];
+    try { pending = JSON.parse(localStorage.getItem('vp_netprobe_q') || '[]'); } catch (_) {}
+    if (!Array.isArray(pending)) pending = [];
+    pending.push(payload);
+    const left = [];
+    for (const item of pending) {
+      try {
+        const resp = await window.sbFetchFailover(window.SUPABASE_URL + '/rest/v1/rpc/report_net_probe', {
+          method: 'POST',
+          headers: { 'apikey': window.SUPABASE_ANON_KEY, 'Authorization': 'Bearer ' + window.SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ p_payload: { ...item, via_host: window.SUPABASE_URL } })
+        });
+        if (!resp.ok) left.push(item);
+      } catch (_) { left.push(item); }
+    }
+    try { localStorage.setItem('vp_netprobe_q', JSON.stringify(left.slice(-5))); } catch (_) {}
+    return true;
+  } catch (_) { return false; }
+};

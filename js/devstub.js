@@ -1118,6 +1118,7 @@
     throw new Error(`dev: запрос наружу заблокирован (${url})`);
   };
   window.syncServerClock = async () => { window.__serverClockOffsetMs = 0; return true; };
+  window.vpNetProbe = async () => false;
 
   // ── Плашка ─────────────────────────────────────────────────────────────────
   const banner = () => {

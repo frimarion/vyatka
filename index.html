@@ -1480,6 +1480,7 @@ document.addEventListener("touchmove", e => {
     try { tg.setHeaderColor("#E9531F"); tg.setBackgroundColor("#FBEFE1"); } catch (_) {}
   }
   const haptic = (kind) => { try { tg?.HapticFeedback?.impactOccurred(kind || "light"); } catch (_) {} };
+  setTimeout(() => window.vpNetProbe?.(tg), 4000);
 
   const TOKEN_KEY = "vp_app_token";
   // Редакция документов клуба (js/config.js) сохраняется вместе с согласием

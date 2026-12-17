@@ -202,5 +202,28 @@ const okJson = (body = '{"ok":true}') => new Response(body, {
     assert.equal(ctx.SUPABASE_URL, "https://vyatkapoker.ru/sb");
   }
 
+  // 9. Диагностика связи vpNetProbe: замеряет все 3 хоста, шлёт report_net_probe и соблюдает интервал 6 ч.
+  {
+    const reports = [];
+    const { ctx, store } = makeContext(async (url, opts) => {
+      if (url.includes("/rpc/net_probe")) return new Response(BIG_PROBE);
+      if (url.includes("/rpc/report_net_probe")) {
+        reports.push(JSON.parse(opts.body).p_payload);
+        return new Response(null, { status: 204 });
+      }
+      return okJson();
+    });
+    await ctx.__sbHostPick;
+    assert.equal(await ctx.vpNetProbe({ platform: "ios", version: "7.10" }), true);
+    assert.equal(reports.length, 1);
+    assert.deepEqual(reports[0].results.map((r) => r.host), ["/sb", "api", "gw"]);
+    assert.equal(reports[0].platform, "ios");
+    assert.equal(reports[0].via_host, "https://vyatkapoker.ru/sb");
+    assert.equal(store.get("vp_netprobe_q"), "[]");
+    // Повторный запуск в пределах 6 часов пропускается.
+    assert.equal(await ctx.vpNetProbe({ platform: "ios" }), false);
+    assert.equal(reports.length, 1);
+  }
+
   console.log("network-failover: all checks passed");
 })();
