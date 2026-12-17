@@ -15,16 +15,13 @@ const UPSTREAMS = ['https://api.vyatkapoker.ru'];
 const ALLOWED_PREFIXES = ['/rest/v1/', '/auth/v1/', '/storage/v1/', '/functions/v1/'];
 const PASS_REQ = ['apikey', 'authorization', 'content-type', 'prefer', 'range', 'range-unit',
   'accept', 'accept-profile', 'content-profile', 'x-client-info', 'if-none-match',
-  'if-modified-since', 'x-supabase-api-version', 'origin',
+  'if-modified-since', 'x-supabase-api-version', 'x-vp-token', 'origin',
   'access-control-request-method', 'access-control-request-headers'];
 const PASS_RESP = ['content-type', 'content-range', 'content-profile', 'preference-applied',
   'location', 'cache-control', 'etag', 'last-modified', 'expires', 'content-disposition',
   'access-control-allow-origin', 'access-control-allow-methods',
   'access-control-allow-headers', 'access-control-expose-headers',
   'access-control-max-age', 'access-control-allow-credentials', 'vary'];
-
-// Хостинг сам PHP-ответы не сжимает: списки турниров и состояние комнаты без этого в разы тяжелее.
-if (!ini_get('zlib.output_compression')) ob_start('ob_gzhandler');
 
 $uri = $_SERVER['REQUEST_URI'] ?? '/';
 $pos = strpos($uri, '/sb/');
@@ -33,12 +30,24 @@ $allowed = false;
 foreach (ALLOWED_PREFIXES as $p) { if (strpos($path, $p) === 0) { $allowed = true; break; } }
 if (!$allowed) { http_response_code(404); header('Content-Type: text/plain'); echo 'not found'; exit; }
 
+// Хостинг сам PHP-ответы не сжимает: списки турниров и состояние комнаты без этого в разы тяжелее.
+// Бинарные картинки из Storage повторно не сжимаем.
+if (strpos($path, '/storage/v1/') !== 0 && !ini_get('zlib.output_compression')) ob_start('ob_gzhandler');
+
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $body = in_array($method, ['GET', 'HEAD'], true) ? null : file_get_contents('php://input');
 
+$incomingHeaders = function_exists('getallheaders') ? getallheaders() : [];
+if (!$incomingHeaders) {
+  foreach ($_SERVER as $k => $v) {
+    if (strpos($k, 'HTTP_') === 0) $incomingHeaders[str_replace('_', '-', substr($k, 5))] = $v;
+  }
+  if (!empty($_SERVER['CONTENT_TYPE'])) $incomingHeaders['Content-Type'] = $_SERVER['CONTENT_TYPE'];
+}
+
 $reqHeaders = [];
 $hasAuth = false;
-foreach (getallheaders() as $name => $value) {
+foreach ($incomingHeaders as $name => $value) {
   if (!in_array(strtolower($name), PASS_REQ, true)) continue;
   if (strtolower($name) === 'authorization') { if ($value === '') continue; $hasAuth = true; }
   $reqHeaders[] = $name . ': ' . $value;

@@ -109,8 +109,11 @@
   // С уровнем (lv = { level, rank_key }) аватарка заворачивается в рамку ранга
   // и получает бейдж с номером уровня; без него — прежняя разметка.
   function avatarHtml(name, photoUrl, cls = "avatar", lv = null, badge = true) {
-    const inner = photoUrl
-      ? `<span class="${cls}"><img src="${escHtml(photoUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer"/></span>`
+    const src = photoUrl && typeof window !== "undefined" && typeof window.vpAvatarSrc === "function"
+      ? window.vpAvatarSrc(photoUrl)
+      : photoUrl;
+    const inner = src
+      ? `<span class="${cls}"><img src="${escHtml(src)}" alt="" loading="lazy" data-vp-avatar="1" referrerpolicy="no-referrer" onerror="window.vpRetryAvatar&&window.vpRetryAvatar(this)"/></span>`
       : `<span class="${cls}">${escHtml(initials(name))}</span>`;
     const level = clampInt(lv?.level, 0);
     if (!level) return inner;

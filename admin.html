@@ -578,7 +578,9 @@
 
   const TBL = window.VP_TABLES;
   const ROOMS_BRANCH = window.VP_ROOMS_BRANCH ?? null;   // null — комнаты только свои
-  const sb = supabase.createClient(window.SUPABASE_URL, window.SUPABASE_ANON_KEY, { global: { fetch: window.sbFetchFailover } });
+  // Realtime (websocket) через PHP-прокси /sb не ходит — клиент открываем на прямом хосте,
+  // а все HTTP/REST/Auth запросы sbFetchFailover сам ведёт через рабочий путь (сначала /sb).
+  const sb = supabase.createClient(window.SUPABASE_DIRECT_URL || window.SUPABASE_URL, window.SUPABASE_ANON_KEY, { global: { fetch: window.sbFetchFailover } });
   // Служебная строка макетов комнатой не открывается: ссылка на неё показала бы
   // пустой турнир и позволила бы затереть макеты таймером.
   const rawRoomId = ((new URLSearchParams(location.search)).get("room") || "").trim();

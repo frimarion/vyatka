@@ -350,7 +350,9 @@ body.ornament::before{opacity:.3}
     remainingSec, levelRemainingSec, lateRegRemainingSec, nextBreakInSec, advanceExpiredLevels,
   } = window.VP;
 
-  const sb = supabase.createClient(window.SUPABASE_URL, window.SUPABASE_ANON_KEY, { global: { fetch: window.sbFetchFailover } });
+  // Realtime (websocket) через PHP-прокси /sb не ходит — клиент открываем на прямом хосте,
+  // а все HTTP-запросы sbFetchFailover сам ведёт через рабочий путь (сначала /sb).
+  const sb = supabase.createClient(window.SUPABASE_DIRECT_URL || window.SUPABASE_URL, window.SUPABASE_ANON_KEY, { global: { fetch: window.sbFetchFailover } });
   const roomId = ((new URLSearchParams(location.search)).get("room") || "").trim();
   const themeOverride = ["light", "dark"].includes(new URLSearchParams(location.search).get("theme"))
     ? new URLSearchParams(location.search).get("theme") : null;

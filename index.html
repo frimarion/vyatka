@@ -3188,7 +3188,7 @@ document.addEventListener("touchmove", e => {
   $("plAvWrap").onclick = () => {
     if (!plPhoto) return;
     haptic();
-    const img = $("photoImg"), orig = plPhoto;
+    const img = $("photoImg"), orig = window.vpAvatarSrc ? window.vpAvatarSrc(plPhoto) : plPhoto;
     // Не открылась крупная — показываем ту же миниатюру, что в профиле.
     img.onerror = () => { img.onerror = null; img.src = orig; };
     img.src = bigPhoto(orig).url;

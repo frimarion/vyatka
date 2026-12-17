@@ -1,19 +1,21 @@
 // Три независимых пути к одному и тому же бэкенду (схема из Дойла):
-// - прямой API на Timeweb VPS — основной для РФ, таймера и realtime (websocket);
-// - PHP-прокси /sb на самом сайте (reg.ru) — спасает на мобильном интернете,
-//   когда ТСПУ урывками рвёт TLS с API-сервером, а соединение с сайтом уже открыто;
+// - PHP-прокси /sb на самом сайте (reg.ru) — основной для HTTP/RPC: на мобильном
+//   интернете (в частности МТС) ТСПУ режет или замораживает TLS к Timeweb VPS,
+//   а соединение с самим сайтом у браузера уже открыто — по нему загрузилась страница;
+// - прямой API на Timeweb VPS — запасной для HTTP и единственный для websocket (realtime);
 // - gw через Cloudflare — быстрый путь при VPN и из-за границы.
 window.SUPABASE_HOSTS = [
-  "https://api.vyatkapoker.ru",  // свой Supabase напрямую — основной для таймера и админки
-  "https://vyatkapoker.ru/sb",   // PHP-прокси на самом сайте (sb/): резерв при обрывах TLS на мобильном
+  "https://vyatkapoker.ru/sb",   // PHP-прокси на самом сайте (sb/) — основной для HTTP/RPC
+  "https://api.vyatkapoker.ru",  // свой Supabase напрямую — fallback и websocket (realtime)
   "https://gw.vyatkapoker.ru"    // тот же бэкенд через Cloudflare — быстрый путь при VPN / из-за границы
 ];
-// Стартовый хост — всегда прямой: по нему createClient поднимает websocket (realtime),
-// а через PHP-прокси тот не ходит. Обычные запросы sbFetchFailover переключает сам.
+// Websocket (realtime) через PHP-прокси не ходит — админка и дисплей открывают
+// клиент supabase-js на прямом хосте, а все HTTP-запросы всё равно идут через sbFetchFailover.
+window.SUPABASE_DIRECT_URL = window.SUPABASE_HOSTS.find(h => !h.endsWith('/sb') && !h.includes('//gw.')) || window.SUPABASE_HOSTS[0];
 window.SUPABASE_URL = (() => {
   try {
-    const s = localStorage.getItem('vp_sb_host2');
-    if (window.SUPABASE_HOSTS.includes(s) && !s.endsWith('/sb') && !s.includes('//gw.')) return s;
+    const s = localStorage.getItem('vp_sb_host3');
+    if (window.SUPABASE_HOSTS.filter(h => !h.includes('//gw.')).includes(s)) return s;
   } catch(_){}
   return window.SUPABASE_HOSTS[0];
 })();
@@ -114,6 +116,7 @@ window.sbFetchFailover = async function(input, init) {
   const READ_RPCS = new Set([
     'server_time_ms', 'net_probe', 'try_acquire_room_lock',
     'vp_app_me', 'vp_app_rating', 'vp_app_player_public', 'vp_app_helper_search',
+    'vp_app_final_excluded', 'vp_tournament_roster', 'vp_tournament_results',
     'vp_display_rooms', 'vp_final_roster', 'vp_final_excluded',
     'vp_levels_for', 'vp_operator_rooms', 'vp_room_players'
   ]);
@@ -153,7 +156,7 @@ window.sbFetchFailover = async function(input, init) {
       h.delete('content-encoding'); h.delete('content-length');  // body is already decoded
       if (base !== window.SUPABASE_URL) {
         window.SUPABASE_URL = base;
-        if (!base.includes('//gw.')) { try { localStorage.setItem('vp_sb_host2', base); } catch(_){} }
+        if (!base.includes('//gw.')) { try { localStorage.setItem('vp_sb_host3', base); } catch(_){} }
       }
       // Null-body statuses (204/205/304/101/103) forbid ANY body — even an empty buffer throws
       // "Response with null body status cannot have body". PostgREST returns 204 on writes.
@@ -177,11 +180,11 @@ window.sbFetchFailover = async function(input, init) {
   throw lastErr || new Error('all_endpoints_unreachable');
 };
 
-// Выбор хоста при загрузке: спрашиваем все пути (включая Cloudflare gw) одновременно
-// через net_probe(40000) (~23 КБ в gzip, выше 16 КБ порога ТСПУ).
-// В РФ без VPN gw упирается в ТСПУ, а основной (первый) отвечает быстрее 1,5 с и берётся
-// сразу; с VPN gw отдаёт 23 КБ быстрее прямых РФ-хостов и забирает запросы на сессию.
-window.__sbHostPick = (() => {
+// Выбор хоста при загрузке и после смены сети: спрашиваем все пути (включая Cloudflare gw)
+// одновременно через net_probe(40000) (~23 КБ в gzip, выше 16 КБ порога ТСПУ).
+// Основной (/sb) берём сразу, как только он ответил (или ждём его до 1,5 с);
+// с VPN gw отдаёт 23 КБ быстрее РФ-хостов и забирает запросы на сессию (не закрепляясь в localStorage).
+window.pickFastestHost = function() {
   const racers = window.SUPABASE_HOSTS.slice();
   const preferred = racers[0];
   const ctrls = racers.map(() => new AbortController());
@@ -192,7 +195,10 @@ window.__sbHostPick = (() => {
       if (settled) return;
       settled = true;
       racers.forEach(h => { if (!answered.has(h)) window.__sbHostBadUntil[h] = Date.now() + 60000; });
-      if (base) window.SUPABASE_URL = base;
+      if (base) {
+        window.SUPABASE_URL = base;
+        if (!base.includes('//gw.')) { try { localStorage.setItem('vp_sb_host3', base); } catch(_){} }
+      }
       resolve();
     };
     setTimeout(() => { waited = true; if (fallback) choose(fallback); }, 1500);
@@ -214,4 +220,51 @@ window.__sbHostPick = (() => {
       });
     });
   }).finally(() => ctrls.forEach(c => c.abort()));
-})();
+};
+window.__sbHostPick = window.pickFastestHost();
+
+// Аватарки в БД хранятся с абсолютным URL прямого хоста (api.vyatkapoker.ru/storage/v1/...).
+// Переписываем на текущий рабочий хост (обычно /sb), чтобы фото грузились и на МТС;
+// внешние ссылки (VK, TG) не трогаем.
+window.vpAvatarSrc = function(url) {
+  if (typeof url !== 'string' || !url) return url;
+  const host = window.SUPABASE_HOSTS.find(h => url.indexOf(h + '/') === 0);
+  return host ? window.SUPABASE_URL + url.slice(host.length) : url;
+};
+
+window.vpRetryAvatar = function(img) {
+  if (!img) return;
+  const src = img.getAttribute('src') || '';
+  const host = window.SUPABASE_HOSTS.find(h => src.indexOf(h + '/') === 0);
+  if (!host) { img.style.visibility = 'hidden'; return; }
+  const tried = new Set((img.dataset.avatarTried || '').split('|').filter(Boolean));
+  tried.add(host);
+  img.dataset.avatarTried = [...tried].join('|');
+  const next = [window.SUPABASE_URL, ...window.SUPABASE_HOSTS].find(h => !tried.has(h));
+  if (!next) { img.style.visibility = 'hidden'; return; }
+  img.style.visibility = '';
+  img.src = next + src.slice(host.length);
+};
+
+// При смене сети (Wi-Fi ↔ МТС) сбрасываем штрафы, возвращаемся к /sb и заново прогоняем гонку хостов.
+window.resetNetworkHost = function() {
+  window.__sbHostBadUntil = {};
+  window.SUPABASE_URL = window.SUPABASE_HOSTS[0];
+  try { localStorage.removeItem('vp_sb_host3'); } catch(_) {}
+  window.__sbHostPick = window.pickFastestHost();
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    document.querySelectorAll('img[data-vp-avatar]').forEach(img => {
+      delete img.dataset.avatarTried;
+      if (img.style.visibility === 'hidden' || !img.complete || !img.naturalWidth) {
+        img.style.visibility = '';
+        img.src = window.vpAvatarSrc(img.getAttribute('src') || '');
+      }
+    });
+  }
+};
+if (typeof window.addEventListener === 'function') {
+  window.addEventListener('online', window.resetNetworkHost);
+}
+if (typeof navigator !== 'undefined' && navigator.connection && typeof navigator.connection.addEventListener === 'function') {
+  navigator.connection.addEventListener('change', window.resetNetworkHost);
+}

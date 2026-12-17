@@ -102,10 +102,10 @@ git push origin main
 
 ## 6. Что лежит в вебруте
 
-`index.html`, `admin.html`, `display.html`, `css/`, `js/`, `lib/` и
-[`htaccess`](htaccess) под именем `.htaccess`. Миграции, тесты и этот рунбук
-на хостинг не уезжают — в `deploy.yml` каталог собирается списком, а не
-копированием репозитория целиком.
+`index.html`, `admin.html`, `display.html`, `css/`, `js/`, `lib/`, `sb/` (PHP-прокси
+API для мобильных сетей) и [`htaccess`](htaccess) под именем `.htaccess`. Миграции,
+тесты и этот рунбук на хостинг не уезжают — в `deploy.yml` каталог собирается
+списком, а не копированием репозитория целиком.
 
 `.htaccess` заодно даёт короткие адреса: `/admin` и `/display` работают без
 `.html`. Ссылка на ТВ выглядит как `https://vyatkapoker.ru/display?room=ABC123`.
